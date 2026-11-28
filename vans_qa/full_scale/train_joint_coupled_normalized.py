@@ -210,7 +210,7 @@ def main():
                           "the rest of the run -- cheaper than training the full 2 epochs just to "
                           "discard everything past step 4000.")
     ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--lr_schedule", choices=["constant", "warmup_cosine"], default="constant",
+    ap.add_argument("--lr_schedule", choices=["constant", "warmup_cosine", "two_stage"], default="constant",
                      help="'constant' (default, unchanged from job-22/42/60/72): --lr the whole "
                           "run. 'warmup_cosine': linear warmup over --warmup_steps then cosine "
                           "decay to 0 over the remaining steps -- tests whether job-72's step~4500 "
@@ -219,6 +219,16 @@ def main():
                           "longer than 2 epochs safe to try.")
     ap.add_argument("--warmup_steps", type=int, default=200,
                      help="only used when --lr_schedule warmup_cosine")
+    ap.add_argument("--stage2_start_step", type=int, default=None,
+                     help="--lr_schedule two_stage: injector/predictor/bridge train at --lr until this "
+                          "step, then decay to 0 by the last step (cosine); the VLM LoRA group stays at "
+                          "lr 0 until this step (gradients and AdamW moments still accumulate), then "
+                          "warms up to --vlm_lr. Stage 1 and 2 in one run keep the optimizer state, unlike "
+                          "resuming a checkpoint. Equal to the resume step on a --resume_from run, it "
+                          "decays the injector lr from the resume point with the LoRA on from the start.")
+    ap.add_argument("--vlm_warmup_steps", type=int, default=0,
+                     help="--lr_schedule two_stage: linear warmup of the VLM LoRA lr after "
+                          "--stage2_start_step (0 = straight to --vlm_lr)")
     ap.add_argument("--vlm_lr", type=float, default=None,
                      help="separate learning rate for the shared VLM's own LoRA params "
                           "(vlm_lora_params), as its own AdamW param group -- defaults to --lr "
@@ -594,7 +604,9 @@ def main():
               f"(total forward={len(fwd_train)} reverse={len(rev_train)}); "
               f"grad_accum_steps={args.grad_accum_steps} -> {opt_steps_per_epoch} optimizer steps/epoch", flush=True)
 
-    total_steps = args.epochs * opt_steps_per_epoch
+    # `step` is absolute (a --resume_from run continues from resume_step) and so is
+    # --max_steps, so the schedule ends at the absolute step where training stops.
+    total_steps = resume_step + args.epochs * opt_steps_per_epoch
     if args.max_steps:
         # The schedule ends where training actually stops, so runs capped to
         # the same --max_steps get the same lr curve whatever their split size.
@@ -611,6 +623,32 @@ def main():
         scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
         if is_main:
             print(f"[INFO] lr_schedule=warmup_cosine warmup_steps={warmup_steps} total_steps={total_steps}", flush=True)
+        for _ in range(resume_step):
+            scheduler.step()
+    elif args.lr_schedule == "two_stage":
+        if args.stage2_start_step is None:
+            ap.error("--lr_schedule two_stage needs --stage2_start_step")
+        s2, vlm_warmup = args.stage2_start_step, args.vlm_warmup_steps
+
+        def _scratch_lambda(done_steps):
+            if done_steps < s2:
+                return 1.0
+            progress = (done_steps - s2) / max(1, total_steps - s2)
+            return 0.5 * (1.0 + math.cos(math.pi * min(progress, 1.0)))
+
+        def _vlm_lambda(done_steps):
+            # lr 0 before s2: the LoRA params still get gradients, so AdamW's
+            # moments are already warm when they start moving
+            if done_steps < s2:
+                return 0.0
+            return 1.0 if vlm_warmup <= 0 else min(1.0, (done_steps - s2 + 1) / vlm_warmup)
+
+        lambdas = [_scratch_lambda] + ([_vlm_lambda] if len(opt.param_groups) > 1 else [])
+        scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambdas)
+        if is_main:
+            print(f"[INFO] lr_schedule=two_stage: injector/predictor/bridge lr constant until step {s2}, "
+                  f"then cosine to 0 at step {total_steps}; VLM LoRA lr 0 until step {s2}, then "
+                  f"{vlm_warmup}-step warmup to --vlm_lr", flush=True)
         for _ in range(resume_step):
             scheduler.step()
     else:
