@@ -196,6 +196,20 @@ def _from_ipc_safe(obj):
 # hundreds-of-MB range per the same measurement).
 DECODE_WORKER_MEMORY_LIMIT_BYTES = 20 * 1024 ** 3  # 20GB per worker (virtual address space, not RSS)
 
+# The ~8.75GB baseline above was measured on a small node. Thread-related
+# virtual reservations scale with the node's core count -- glibc reserves a
+# 64MB malloc arena per thread (up to 8x cores) and torch/OpenMP/MKL size their
+# pools to the cores -- so on 64-128-core nodes (node-1-1/1-3/1-4, node-2-2,
+# bak-hpc2) workers crossed the 20GB cap and failed with "Thread creation
+# failed: Resource temporarily unavailable", MemoryError on 8 KiB allocations,
+# std::bad_alloc and EOFError (dead worker). Spawned workers inherit this
+# environment and read it at start-up, so capping it here makes their footprint
+# independent of the node. Parents that imported torch before this module keep
+# their own thread settings.
+for _var, _val in (("MALLOC_ARENA_MAX", "2"), ("OMP_NUM_THREADS", "2"), ("MKL_NUM_THREADS", "2"),
+                   ("OPENBLAS_NUM_THREADS", "2"), ("NUMEXPR_NUM_THREADS", "2")):
+    os.environ.setdefault(_var, _val)
+
 
 def _decode_video_worker(conn, abs_path, requested_frames, prompt_text):
     # Runs in a throwaway child process (see build_inputs) so a hung native
