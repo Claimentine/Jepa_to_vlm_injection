@@ -28,9 +28,6 @@ spec:
                     operator: NotIn
                     values:
                       - node-2-3.sdsc.optiputer.net
-                      - node-1-3.sdsc.optiputer.net
-                      - node-1-4.sdsc.optiputer.net
-                      - bak-hpc2.csub.edu
       containers:
         - name: v3-two-stage
           image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
