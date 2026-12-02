@@ -517,7 +517,10 @@ def main():
             # right after loading, before injector construction) -- its
             # state_dict keys already match this checkpoint's LoRA-only
             # format.
-            model.load_state_dict(ckpt["vlm_lora_state"], strict=False)
+            unexpected = model.load_state_dict(ckpt["vlm_lora_state"], strict=False).unexpected_keys
+            if unexpected:
+                raise RuntimeError(f"vlm_lora_state keys not in the model: {unexpected[:3]}")
+            print(f"[INFO] resumed {len(ckpt['vlm_lora_state'])} VLM LoRA tensors", flush=True)
         resume_step = ckpt["step"]
         if is_main:
             print(f"[INFO] resumed injector/predictor/bridge weights from {args.resume_from} "
@@ -870,11 +873,25 @@ def main():
                 if step % 50 == 0:
                     print(f"[epoch {epoch} step {step}] {log_entry}", flush=True)
 
+            # Saved before validation, so a crash in validation doesn't lose the weights.
+            if is_main and args.save_every_steps and step % args.save_every_steps == 0:
+                ckpt_step = {
+                    "step": step, "injection_mode": args.injection_mode, "layer_strategy": args.layer_strategy,
+                    "no_jepa_injection": args.no_jepa_injection,
+                    "injector_state": injector.state_dict(),
+                    "predictor_state": predictor.state_dict(), "bridge_state": bridge.state_dict(),
+                }
+                if args.lora_vlm:
+                    ckpt_step["vlm_lora_state"] = lora_state_dict(model)
+                torch.save(ckpt_step, os.path.join(run_dir, f"step_{step}.pt"))
+                print(f"[epoch {epoch} step {step}] saved checkpoint -> step_{step}.pt", flush=True)
+
             if is_main and step % args.val_every_steps == 0:
                 fwd_val_tally = fwd.evaluate_logprob(
                     model, processor, hook, injector, fwd_val, "cross_attn", n_tokens, placeholder_id, device, rng,
                     symmetric=args.symmetric_options,
                 )
+                print(f"[epoch {epoch} step {step}] forward val: {fwd_val_tally.summary_str()}", flush=True)
                 rev_val_metrics, n_rev_val = rev.evaluate(predictor, get_rev_pair, rev_val, "crossattn", device)
                 print(f"[epoch {epoch} step {step}] fwd_val_acc={fwd_val_tally.summary_str()}  "
                       f"rev_val_mse={rev_val_metrics['pred_loss']:.4f} (n={n_rev_val})", flush=True)
@@ -903,18 +920,6 @@ def main():
                     if args.lora_vlm:
                         ckpt_rev["vlm_lora_state"] = lora_state_dict(model)
                     torch.save(ckpt_rev, os.path.join(run_dir, "best_reverse.pt"))
-
-            if is_main and args.save_every_steps and step % args.save_every_steps == 0:
-                ckpt_step = {
-                    "step": step, "injection_mode": args.injection_mode, "layer_strategy": args.layer_strategy,
-                    "no_jepa_injection": args.no_jepa_injection,
-                    "injector_state": injector.state_dict(),
-                    "predictor_state": predictor.state_dict(), "bridge_state": bridge.state_dict(),
-                }
-                if args.lora_vlm:
-                    ckpt_step["vlm_lora_state"] = lora_state_dict(model)
-                torch.save(ckpt_step, os.path.join(run_dir, f"step_{step}.pt"))
-                print(f"[epoch {epoch} step {step}] saved checkpoint -> step_{step}.pt", flush=True)
 
             # `step` is incremented identically on every rank (all ranks run
             # the same n_steps_per_epoch in lockstep -- see the known,

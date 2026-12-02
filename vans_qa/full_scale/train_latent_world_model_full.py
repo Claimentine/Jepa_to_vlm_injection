@@ -330,12 +330,24 @@ def evaluate(predictor, get_pair, pids, guidance, device, max_items=None):
     use_pids = pids[:max_items] if max_items else pids
     with torch.no_grad():
         for pid in use_pids:
-            in_feats, out_feats, extras = get_pair(pid)
-            m = forward_step(predictor, in_feats, out_feats, extras, guidance, device)
+            # A slow storage read can time out a decode (killed job-195's step-2000
+            # val): retry once, then leave the item out of the mean.
+            m = None
+            for attempt in range(2):
+                try:
+                    in_feats, out_feats, extras = get_pair(pid)
+                    m = forward_step(predictor, in_feats, out_feats, extras, guidance, device)
+                    break
+                except TimeoutError as e:
+                    print(f"[WARN] rev eval {'retry' if attempt == 0 else 'skip'} {pid}: {e}", flush=True)
+            if m is None:
+                continue
             for k in totals:
                 totals[k] += float(m[k].item())
             n += 1
     predictor.train()
+    if use_pids and n < 0.8 * len(use_pids):
+        raise RuntimeError(f"reverse eval decoded only {n}/{len(use_pids)} items")
     return {k: v / max(n, 1) for k, v in totals.items()}, n
 
 
