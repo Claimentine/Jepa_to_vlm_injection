@@ -27,6 +27,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _low_rank(x, a, b, scaling, dropout):
+    """scaling * B(A(x)) with fp32 master weights cast to x's dtype for the
+    matmuls: activations and memory stay in the host model's precision (bf16
+    for Qwen3-VL) while the optimizer updates fp32 copies. Stored in bf16, an
+    update far below bf16's resolution at the weights' magnitude is rounded away:
+    job-181 (VLM LoRA lr 5e-6) changed only 4.6-8.4% of lora_A's elements per
+    500 updates. Gradients flow back through .to() into the fp32 weights."""
+    h = F.linear(dropout(x), a.weight.to(x.dtype))
+    return F.linear(h, b.weight.to(x.dtype)) * scaling
+
+
 class LoRALinear(nn.Module):
     def __init__(self, base: nn.Linear, r=8, alpha=16, dropout=0.0):
         super().__init__()
@@ -35,19 +46,19 @@ class LoRALinear(nn.Module):
             p.requires_grad_(False)
         self.r = r
         self.scaling = alpha / r
-        # base is typically already on its final device/dtype (LoRA wrapping
-        # happens after the host model's own .to(device) call) -- lora_A/B
-        # must match it, or the very first forward hits a cpu/cuda mismatch
-        # (confirmed by job-149's traceback: "mat2 is on cpu, different from
-        # other tensors on cuda:0").
-        self.lora_A = nn.Linear(base.in_features, r, bias=False, device=base.weight.device, dtype=base.weight.dtype)
-        self.lora_B = nn.Linear(r, base.out_features, bias=False, device=base.weight.device, dtype=base.weight.dtype)
+        # base is typically already on its final device (LoRA wrapping happens
+        # after the host model's own .to(device) call) -- lora_A/B must match
+        # it, or the very first forward hits a cpu/cuda mismatch (job-149:
+        # "mat2 is on cpu, different from other tensors on cuda:0"). Always
+        # fp32, whatever base's dtype: see _low_rank.
+        self.lora_A = nn.Linear(base.in_features, r, bias=False, device=base.weight.device, dtype=torch.float32)
+        self.lora_B = nn.Linear(r, base.out_features, bias=False, device=base.weight.device, dtype=torch.float32)
         nn.init.kaiming_uniform_(self.lora_A.weight, a=math.sqrt(5))
         nn.init.zeros_(self.lora_B.weight)
         self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
 
     def forward(self, x):
-        return self.base(x) + self.lora_B(self.lora_A(self.dropout(x))) * self.scaling
+        return self.base(x) + _low_rank(x, self.lora_A, self.lora_B, self.scaling, self.dropout)
 
     # Passthroughs so code that introspects a plain nn.Linear's shape/weight
     # attributes (not just calls it) still works on a wrapped layer -- e.g.
@@ -99,11 +110,12 @@ class LoRAMultiheadAttention(nn.Module):
         self.num_heads = base.num_heads
         self.r = r
         self.scaling = alpha / r
-        _dev, _dtype = base.in_proj_weight.device, base.in_proj_weight.dtype
+        _dev = base.in_proj_weight.device
 
         def _make_lora_pair():
-            a = nn.Linear(self.embed_dim, r, bias=False, device=_dev, dtype=_dtype)
-            b = nn.Linear(r, self.embed_dim, bias=False, device=_dev, dtype=_dtype)
+            # fp32 master weights, as in LoRALinear (see _low_rank)
+            a = nn.Linear(self.embed_dim, r, bias=False, device=_dev, dtype=torch.float32)
+            b = nn.Linear(r, self.embed_dim, bias=False, device=_dev, dtype=torch.float32)
             nn.init.kaiming_uniform_(a.weight, a=math.sqrt(5))
             nn.init.zeros_(b.weight)
             return a, b
@@ -122,9 +134,9 @@ class LoRAMultiheadAttention(nn.Module):
         # forward always does its OWN in_proj, so re-entering it after
         # projecting here would double-project.
         bias = self.base.in_proj_bias
-        dq = self.lora_B_q(self.lora_A_q(self.dropout(query))) * self.scaling
-        dk = self.lora_B_k(self.lora_A_k(self.dropout(key))) * self.scaling
-        dv = self.lora_B_v(self.lora_A_v(self.dropout(value))) * self.scaling
+        dq = _low_rank(query, self.lora_A_q, self.lora_B_q, self.scaling, self.dropout)
+        dk = _low_rank(key, self.lora_A_k, self.lora_B_k, self.scaling, self.dropout)
+        dv = _low_rank(value, self.lora_A_v, self.lora_B_v, self.scaling, self.dropout)
         q = F.linear(query, self.base.in_proj_weight[: self.embed_dim], bias[: self.embed_dim] if bias is not None else None) + dq
         k = F.linear(key, self.base.in_proj_weight[self.embed_dim: 2 * self.embed_dim], bias[self.embed_dim: 2 * self.embed_dim] if bias is not None else None) + dk
         v = F.linear(value, self.base.in_proj_weight[2 * self.embed_dim:], bias[2 * self.embed_dim:] if bias is not None else None) + dv

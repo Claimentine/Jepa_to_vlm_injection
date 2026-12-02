@@ -244,8 +244,9 @@ def main():
                           "warmup_cosine factor still multiplies both groups' base lr identically "
                           "(LambdaLR with one lr_lambda applies to every param group).")
     ap.add_argument("--grad_clip_norm", type=float, default=1.0,
-                     help="torch.nn.utils.clip_grad_norm_ max_norm applied to all_params before "
-                          "opt.step(), 0 to disable. round1 (job-155/job-160) had NO grad clipping "
+                     help="torch.nn.utils.clip_grad_norm_ max_norm, applied SEPARATELY to the "
+                          "injector/predictor/bridge group (logged as grad_norm) and the VLM LoRA group "
+                          "(vlm_grad_norm) before opt.step(), 0 to disable. round1 (job-155/job-160) had NO grad clipping "
                           "at all -- with two very different-scale losses (fwd cross-entropy, rev "
                           "MSE-distance) landing on the same shared VLM-LoRA weights every step, an "
                           "occasional gradient spike from either side can whipsaw those weights with "
@@ -829,7 +830,13 @@ def main():
             if is_ddp():
                 sync_gradients(all_params, world_size)
             if args.grad_clip_norm > 0:
-                log_entry["grad_norm"] = torch.nn.utils.clip_grad_norm_(all_params, args.grad_clip_norm).item()
+                # Per param group: one global norm let the VLM LoRA's large
+                # gradients (pre-clip norm 10-55 vs ~1-2) shrink the injector's
+                # updates to 2-10% (job-190, LoRA still at lr 0).
+                log_entry["grad_norm"] = torch.nn.utils.clip_grad_norm_(scratch_params, args.grad_clip_norm).item()
+                if vlm_lora_params:
+                    log_entry["vlm_grad_norm"] = torch.nn.utils.clip_grad_norm_(
+                        vlm_lora_params, args.grad_clip_norm).item()
             opt.step()
             opt.zero_grad()
             if scheduler is not None:
