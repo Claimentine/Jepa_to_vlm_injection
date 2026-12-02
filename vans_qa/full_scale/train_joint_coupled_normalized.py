@@ -336,6 +336,11 @@ def main():
                           "killed round6's pod mid-run and the Job controller's automatic pod "
                           "replacement silently restarted training from step 0 with no way to recover "
                           "the lost progress -- this script had no resume path at all until now.")
+    ap.add_argument("--resume_data_position", action="store_true",
+                     help="with --resume_from: continue the data stream where the checkpoint's run stopped "
+                          "instead of replaying epoch 0 from its first item. Needs the same --seed, "
+                          "--qa_split/--rev_qa_split and --grad_accum_steps as the original run (same "
+                          "shuffled order); --epochs then counts from the resumed epoch.")
     ap.add_argument("--lora_vlm", action="store_true",
                      help="FULL-STACK FINE-TUNING (2026-11-07/08/09): freeze the VLM's own pretrained "
                           "weights and LoRA-wrap every nn.Linear in it (301 on Qwen3-VL-2B-Thinking, "
@@ -608,7 +613,15 @@ def main():
 
     # `step` is absolute (a --resume_from run continues from resume_step) and so is
     # --max_steps, so the schedule ends at the absolute step where training stops.
+    start_epoch, start_opt_i = 0, 0
+    if args.resume_data_position and resume_step:
+        start_epoch, start_opt_i = divmod(resume_step, opt_steps_per_epoch)
+        if is_main:
+            print(f"[INFO] --resume_data_position: continuing at epoch {start_epoch} "
+                  f"optimizer step {start_opt_i}/{opt_steps_per_epoch} of the original data order", flush=True)
     total_steps = resume_step + args.epochs * opt_steps_per_epoch
+    if args.resume_data_position:
+        total_steps = (start_epoch + args.epochs) * opt_steps_per_epoch
     if args.max_steps:
         # The schedule ends where training actually stops, so runs capped to
         # the same --max_steps get the same lr curve whatever their split size.
@@ -657,10 +670,13 @@ def main():
         scheduler = None
 
     opt.zero_grad()
-    for epoch in range(args.epochs):
+    for epoch in range(start_epoch + args.epochs if args.resume_data_position else args.epochs):
         rng.shuffle(my_fwd_train)
         rng.shuffle(my_rev_train)
-        for opt_i in range(opt_steps_per_epoch):
+        if epoch < start_epoch:
+            continue  # already trained on by the checkpoint's run
+        first_opt_i = start_opt_i if epoch == start_epoch else 0
+        for opt_i in range(first_opt_i, opt_steps_per_epoch):
             n_ok = 0
             micro_logs = []
             for micro in range(args.grad_accum_steps):
