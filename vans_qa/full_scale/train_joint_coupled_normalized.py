@@ -115,7 +115,8 @@ from common.jepa_injection_model import (  # noqa: E402
 )
 from common.cross_modal_bridge import CrossModalBridge, ForwardingAdapter  # noqa: E402
 from common.lora import (  # noqa: E402
-    apply_lora_to_all_layers, freeze_all_except_lora, lora_trainable_param_count, lora_state_dict,
+    apply_lora_to_all_layers, freeze_all_except_lora, load_lora_state_dict, lora_trainable_param_count,
+    lora_state_dict,
 )
 
 import train_qa_full as fwd  # noqa: E402
@@ -930,7 +931,21 @@ def main():
     if is_main:
         best_reverse_path = os.path.join(run_dir, "best_reverse.pt")
         if os.path.exists(best_reverse_path):
-            predictor.load_state_dict(torch.load(best_reverse_path, map_location=device, weights_only=False)["predictor_state"])
+            # Restore everything the best checkpoint's reverse path ran with:
+            # the predictor reads guidance through bridge.vlm_to_jepa (a
+            # ForwardingAdapter, so the bridge is NOT in predictor_state), and
+            # under --live_vlm the guidance itself comes from the VLM LoRA.
+            # Loading predictor_state alone tested a mix of the best predictor
+            # with the final bridge/LoRA.
+            best_rev = torch.load(best_reverse_path, map_location=device, weights_only=False)
+            predictor.load_state_dict(best_rev["predictor_state"])
+            bridge.load_state_dict(best_rev["bridge_state"])
+            if args.lora_vlm and "vlm_lora_state" in best_rev:
+                load_lora_state_dict(model, best_rev["vlm_lora_state"])
+            if is_main:
+                print(f"[INFO] reverse test: restored predictor, bridge"
+                      f"{' and VLM LoRA' if args.lora_vlm and 'vlm_lora_state' in best_rev else ''} "
+                      f"from best_reverse.pt (step {best_rev.get('step')})", flush=True)
         rev_test_metrics, n_rev_test = rev.evaluate(
             predictor, get_rev_pair, rev_test, "crossattn", device, max_items=args.max_test_items)
         print(f"[TEST] reverse n={n_rev_test} {rev_test_metrics}", flush=True)
