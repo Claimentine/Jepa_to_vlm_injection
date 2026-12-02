@@ -7,7 +7,7 @@
 # sign of a near-zero score margin. A working pipeline should drive the loss
 # on 32 memorisable items well below 0.69; if it can't, something between the
 # injector and the scored logits is broken. Prints per-epoch mean fwd_loss.
-# GPU moved off L40/L40S (us-west L40s were full; queued 4.5h+): now an 80GB A100, freed by stopping job-190.
+# GPU moved off L40/L40S (us-west L40s were full; queued 4.5h+): now an RTX A6000: the a100-limit quota (2) is needed for job-192/195.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -25,11 +25,6 @@ spec:
                     operator: In
                     values:
                       - us-west
-                  - key: nvidia.com/gpu.product
-                    operator: In
-                    values:
-                      - NVIDIA-A100-SXM4-80GB
-                      - NVIDIA-A100-80GB-PCIe
                   - key: kubernetes.io/hostname
                     operator: NotIn
                     values:
@@ -107,12 +102,12 @@ spec:
               cpu: "4"
               memory: "28Gi"
               ephemeral-storage: "4Gi"
-              nvidia.com/a100: "1"
+              nvidia.com/rtxa6000: "1"
             limits:
               cpu: "4.8"
               memory: "32Gi"
               ephemeral-storage: "6Gi"
-              nvidia.com/a100: "1"
+              nvidia.com/rtxa6000: "1"
           volumeMounts:
             - name: git-repo-code
               mountPath: /code
