@@ -194,6 +194,9 @@ def process_video(uid, items, args):
     todo = [it for it in items if not clip_done(args.clips_root, it)]
     if not todo:
         return uid, "skip", None
+    free_gb = shutil.disk_usage(args.clips_root).free / 1e9
+    if free_gb < args.min_free_gb:
+        return uid, "fail", f"only {free_gb:.0f} GB free, below --min_free_gb"
     dl_dir = Path(args.download_root) / uid
     video_path = dl_dir / "v2" / "full_scale" / f"{uid}.mp4"
     try:
@@ -250,6 +253,13 @@ def main():
     root = "/data/vans_work_ego4d_reverse_guided"
     ap.add_argument("--cache_dirs", nargs="+",
                     default=[f"{root}/cache_narration", f"{root}/cache_goalstep"])
+    ap.add_argument("--index_json", default=None,
+                    help="cut the clips of this prebuilt by-video index (build_ego4d_expansion.py) instead of "
+                         "indexing --cache_dirs")
+    ap.add_argument("--order_seed", type=int, default=None, help="shuffle the video order (representative smoke test)")
+    ap.add_argument("--pairs_json", default=None, help="with --index_json: the matching pairs file, for --parts")
+    ap.add_argument("--parts", nargs="+", default=None, help="only videos of these parts (test/val/train)")
+    ap.add_argument("--min_free_gb", type=float, default=500, help="stop starting videos below this much free disk")
     ap.add_argument("--clips_root", default=f"{root}/past_clips")
     ap.add_argument("--download_root", default=f"{root}/tmp_full_videos")
     ap.add_argument("--concurrency", type=int, default=8)
@@ -263,8 +273,19 @@ def main():
     if not os.environ.get("LAB22_API_KEY"):
         write_aws_credentials()
     os.makedirs(args.clips_root, exist_ok=True)
-    by_video = build_index(args.cache_dirs, os.path.join(args.clips_root, "index_by_video.json"))
+    if args.index_json:
+        with open(args.index_json) as f:
+            by_video = json.load(f)
+    else:
+        by_video = build_index(args.cache_dirs, os.path.join(args.clips_root, "index_by_video.json"))
+    if args.parts:
+        with open(args.pairs_json) as f:
+            keep = {p["video_uid"] for p in json.load(f) if p["part"] in args.parts}
+        by_video = {u: v for u, v in by_video.items() if u in keep}
     uids = sorted(by_video)
+    if args.order_seed is not None:
+        import random
+        random.Random(args.order_seed).shuffle(uids)
     if args.limit_videos:
         uids = uids[: args.limit_videos]
     n_pairs = sum(len(by_video[u]) for u in uids)

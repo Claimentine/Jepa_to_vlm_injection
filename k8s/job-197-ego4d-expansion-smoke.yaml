@@ -1,0 +1,100 @@
+# Step 197: Ego4D expansion, CPU only. (1) build_ego4d_expansion.py: video-disjoint
+# splits of the existing pairs + the download index for new videos. (2) smoke
+# test: download 10 new videos, cut past AND future clips, verify them.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ruixin-ego4d-expansion-smoke
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: topology.kubernetes.io/region
+                    operator: In
+                    values:
+                      - us-west
+      containers:
+        - name: ego4d-expansion-smoke
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command:
+            - "bash"
+          args:
+            - "-c"
+            - |
+              set -euo pipefail
+              OUT=/data/vans_work_ego4d_expansion
+              mkdir -p "$OUT/clips"
+              exec > >(tee -a "$OUT/smoke_$(date +%Y%m%dT%H%M%S).log") 2>&1
+              trap 'echo "EXIT code=$? at line $LINENO"' EXIT
+              PY=/home/jovyan/conda-envs/qwen3vl/bin/python
+              cd /code/Jepa_to_vlm_injection
+              "$PY" vans_qa/full_scale/build_ego4d_expansion.py
+              "$PY" -m pip install --quiet lab22 imageio-ffmpeg
+              export PATH="$(dirname "$PY"):$PATH"
+              FETCH="vans_qa/full_scale/fetch_ego4d_past_clips.py --index_json /data/raw_data/ego4d_expansion_index.json --pairs_json /data/raw_data/ego4d_expansion_pairs.json --clips_root $OUT/clips --download_root $OUT/tmp_full_videos --order_seed 1 --concurrency 4 --passes 2"
+              "$PY" $FETCH --parts test --limit_videos 3 --verify 4
+              time "$PY" $FETCH --parts train val --limit_videos 7 --verify 8
+              du -sh "$OUT/clips"; find "$OUT/clips" -name "*.mp4" | wc -l
+              echo "peak memory: $(( $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo 0) / 1048576 )) MB"
+              echo "SCRIPT_DONE"
+          env:
+            - name: VANS_ROOT
+              value: /data
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: LAB22_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: lab22-api-key
+                  key: LAB22_API_KEY
+          resources:
+            requests:
+              cpu: "12"
+              memory: "24Gi"
+              ephemeral-storage: "4Gi"
+            limits:
+              cpu: "14"
+              memory: "32Gi"
+              ephemeral-storage: "6Gi"
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /code
+            - name: conda-storage
+              mountPath: /home/jovyan
+            - name: data-storage
+              mountPath: /data
+      initContainers:
+        - name: init-clone-repo
+          image: alpine/git
+          resources:
+            requests: {cpu: "1", memory: "2Gi", ephemeral-storage: "1Gi"}
+            limits: {cpu: "1", memory: "2Gi", ephemeral-storage: "1200Mi"}
+          args:
+            - clone
+            - --single-branch
+            - https://github.com/Claimentine/Jepa_to_vlm_injection.git
+            - /opt/repo/Jepa_to_vlm_injection
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /opt/repo
+      volumes:
+        - name: git-repo-code
+          emptyDir: {}
+        - name: conda-storage
+          persistentVolumeClaim:
+            claimName: ruixin-conda-vol-ddp2
+        - name: data-storage
+          persistentVolumeClaim:
+            claimName: jepa-vlm-injection-data-vol
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      restartPolicy: Never
+
+# Apply with:
+#   kubectl apply -f job-197-ego4d-expansion-smoke.yaml -n williamli-scvl
