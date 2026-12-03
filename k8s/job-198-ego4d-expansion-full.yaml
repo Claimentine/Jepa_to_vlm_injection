@@ -1,5 +1,5 @@
 # Step 198: full Ego4D expansion download (2,710 videos; job-197's 10-video smoke
-# test passed 60/60 clips). Test videos first, then val, then train. CPU only, 12
+# test passed 60/60 clips). Test videos first, then val, then train. CPU only, 10
 # videos in flight; stops starting videos below 500 GB free. Idempotent.
 apiVersion: batch/v1
 kind: Job
@@ -35,7 +35,7 @@ spec:
               cd /code/Jepa_to_vlm_injection
               "$PY" -m pip install --quiet lab22 imageio-ffmpeg
               export PATH="$(dirname "$PY"):$PATH"
-              FETCH="vans_qa/full_scale/fetch_ego4d_past_clips.py --index_json /data/raw_data/ego4d_expansion_index.json --pairs_json /data/raw_data/ego4d_expansion_pairs.json --clips_root $OUT/clips --download_root $OUT/tmp_full_videos --order_seed 1 --concurrency 12 --passes 3"
+              FETCH="vans_qa/full_scale/fetch_ego4d_past_clips.py --index_json /data/raw_data/ego4d_expansion_index.json --pairs_json /data/raw_data/ego4d_expansion_pairs.json --clips_root $OUT/clips --download_root $OUT/tmp_full_videos --order_seed 1 --concurrency 10 --passes 3"
               "$PY" $FETCH --parts test
               "$PY" $FETCH --parts val
               "$PY" $FETCH --parts train --verify 20
@@ -54,12 +54,12 @@ spec:
                   key: LAB22_API_KEY
           resources:
             requests:
-              cpu: "16"
-              memory: "40Gi"
+              cpu: "14"
+              memory: "28Gi"
               ephemeral-storage: "4Gi"
             limits:
-              cpu: "18"
-              memory: "48Gi"
+              cpu: "16"
+              memory: "32Gi"
               ephemeral-storage: "6Gi"
           volumeMounts:
             - name: git-repo-code
