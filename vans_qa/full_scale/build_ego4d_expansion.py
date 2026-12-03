@@ -35,9 +35,9 @@ def clean_caption(text):
     """Returns a usable caption or None (other people's actions, unsure, too short)."""
     t = (text or "").strip()
     if t.startswith("#"):
-        if not re.match(r"#\s*C\b", t) or "#unsure" in t.lower():
+        if not re.match(r"#\s*C\b", t, re.I) or "#unsure" in t.lower():
             return None
-        t = re.sub(r"^#\s*C\s+(C\s+)?", "", t)
+        t = re.sub(r"^#\s*C\s+(C\s+)?", "", t, flags=re.I)
     if re.search(r"#", t):
         return None
     t = re.sub(r"\s+", " ", t).strip(" .")
@@ -98,6 +98,9 @@ def main():
     ap.add_argument("--val_frac", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
+    if os.path.exists(args.out_index):
+        # clips on disk are named by pid only: a rebuilt index could give a pid a different window
+        ap.error(f"{args.out_index} exists and clips were cut from it; pass new --out_* paths")
     rng = random.Random(args.seed)
 
     meta = {v["video_uid"]: v for v in json.load(open(f"{ann}/ego4d.json"))["videos"]}
