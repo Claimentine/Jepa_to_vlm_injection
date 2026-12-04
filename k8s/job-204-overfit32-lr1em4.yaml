@@ -1,0 +1,145 @@
+# Step 204: job-193's overfit check (32 v3 train items, frozen VLM, symmetric
+# scoring, no grad clipping) at lr 1e-4, 30 epochs. job-193 used lr 1e-3: the loss
+# moved for the first ~30 steps, then sat at exactly ln 2 (489 of 640 steps), i.e.
+# both captions scored the same, as if the injection had swamped the text.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ruixin-overfit32-lr1em4
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: topology.kubernetes.io/region
+                    operator: In
+                    values:
+                      - us-west
+                  - key: nvidia.com/gpu.memory
+                    operator: Gt
+                    values:
+                      - "22000"
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values:
+                      - node-2-3.sdsc.optiputer.net
+      containers:
+        - name: overfit32-lr1em4
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command:
+            - "bash"
+          args:
+            - "-c"
+            - |
+              set -euo pipefail
+              PY=/home/jovyan/conda-envs/qwen3vl/bin/python
+              REPO=/code/Jepa_to_vlm_injection
+              RUNS=/data/raw_data/overfit32_lr1em4_runs
+              cd "$REPO"
+              mkdir -p "$VANS_WORK_ROOT"
+              ln -sfn /data/hf_data/vans_injection_backup "$VANS_WORK_ROOT/clips"
+              ln -sfn /data/hf_data/vans_injection_backup "$VANS_WORK_ROOT/vjepa_cache_full"
+              echo "node: $NODE_NAME"
+              nvidia-smi --query-gpu=index,name,memory.total --format=csv
+              mkdir -p "$RUNS"
+              "$PY" vans_qa/full_scale/train_joint_coupled_normalized.py \
+                --qa_split /data/raw_data/qa_split_temporal_v3.json \
+                --cache_dir /data/vans_work/vlm_guidance_cache_paired \
+                --rev_qa_split /data/raw_data/qa_split_full.json \
+                --disable_norm \
+                --cycle_loss_weight 0 \
+                --bridge_hidden_dim 2048 \
+                --symmetric_options \
+                --grad_clip_norm 0 \
+                --grad_accum_steps 1 \
+                --lr 1e-4 \
+                --max_train_items 32 \
+                --epochs 30 \
+                --val_every_steps 100000 \
+                --save_every_steps 100000 \
+                --max_val_items 2 \
+                --max_test_items 2 \
+                --out_dir "$RUNS" 2>&1 \
+                | tee -a "$RUNS/full_run.log"
+              # per-epoch mean training fwd_loss (32 items = 32 steps per epoch)
+              "$PY" -c "
+              import json
+              rows = [json.loads(l) for l in open('$RUNS/train_log.jsonl') if '\"fwd_loss\"' in l]
+              for e in range(0, len(rows), 32):
+                  seg = [r['fwd_loss'] for r in rows[e:e + 32] if 'fwd_loss' in r]
+                  print('epoch %2d  mean fwd_loss %.4f  min %.4f  (n=%d)' % (e // 32 + 1, sum(seg) / len(seg), min(seg), len(seg)))
+              " 2>&1 | tee -a "$RUNS/full_run.log"
+              echo "SCRIPT_DONE"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: VANS_ROOT
+              value: /data
+            - name: VANS_WORK_ROOT
+              value: /data/vans_work
+            - name: THINKJEPA_ROOT
+              value: /home/jovyan/ThinkJEPA
+            - name: HF_HOME
+              value: /data/hf_cache
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: FORCE_QWENVL_VIDEO_READER
+              value: decord
+          resources:
+            requests:
+              cpu: "4"
+              memory: "28Gi"
+              ephemeral-storage: "4Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "4.8"
+              memory: "32Gi"
+              ephemeral-storage: "6Gi"
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /code
+            - name: conda-storage
+              mountPath: /home/jovyan
+            - name: data-storage
+              mountPath: /data
+      initContainers:
+        - name: init-clone-repo
+          image: alpine/git
+          resources:
+            requests: {cpu: "1", memory: "2Gi", ephemeral-storage: "1Gi"}
+            limits: {cpu: "1", memory: "2Gi", ephemeral-storage: "1200Mi"}
+          args:
+            - clone
+            - --single-branch
+            - https://github.com/Claimentine/Jepa_to_vlm_injection.git
+            - /opt/repo/Jepa_to_vlm_injection
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /opt/repo
+      volumes:
+        - name: git-repo-code
+          emptyDir: {}
+        - name: conda-storage
+          persistentVolumeClaim:
+            claimName: ruixin-conda-vol-vlm2
+        - name: data-storage
+          persistentVolumeClaim:
+            claimName: jepa-vlm-injection-data-vol
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      restartPolicy: Never
+
+# Apply with:
+#   kubectl apply -f job-193-overfit32-symmetric.yaml -n williamli-scvl
