@@ -476,8 +476,10 @@ class AccTally:
         self.n_correct = 0
         self.n_total = 0
         self.by_difficulty = {}
+        self.items = []  # (pid, difficulty, correct), for per-item analysis
 
     def add(self, item, is_correct):
+        self.items.append((item.get("pid"), item.get("difficulty"), bool(is_correct)))
         self.n_correct += int(is_correct)
         self.n_total += 1
         diff = item.get("difficulty")

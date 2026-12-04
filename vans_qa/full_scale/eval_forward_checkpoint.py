@@ -342,6 +342,7 @@ def main():
                 "symmetric_options": args.symmetric_options,
                 "n_total": tally.n_total, "acc": tally.acc,
                 "acc_by_difficulty": tally.acc_by_difficulty,
+                "items": [{"pid": p, "difficulty": d, "correct": c} for p, d, c in tally.items],
             }
             # Write after EVERY checkpoint, not just at the end -- a crash
             # (node eviction, CUDA fault) partway through a multi-checkpoint run
