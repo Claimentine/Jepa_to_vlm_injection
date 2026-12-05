@@ -2,6 +2,7 @@
 # a fresh fp32 VLM LoRA: r 32, alpha 64, lr 2e-5 after a 200-step warmup. as A but r 32 (alpha 64 keeps alpha/r = 2).
 # Same data order (--resume_data_position) and lr curve as job-200, which is the
 # no-LoRA control; AdamW restarts here, unlike in job-200.
+# GPU: L40/L40S/A6000; the second A100 slot went to job-206.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -22,8 +23,9 @@ spec:
                   - key: nvidia.com/gpu.product
                     operator: In
                     values:
-                      - NVIDIA-A100-SXM4-80GB
-                      - NVIDIA-A100-80GB-PCIe
+                      - NVIDIA-L40
+                      - NVIDIA-L40S
+                      - NVIDIA-RTX-A6000
                   - key: kubernetes.io/hostname
                     operator: NotIn
                     values:
@@ -97,12 +99,12 @@ spec:
               cpu: "4"
               memory: "28Gi"
               ephemeral-storage: "4Gi"
-              nvidia.com/a100: "1"
+              nvidia.com/gpu: "1"
             limits:
               cpu: "4.8"
               memory: "32Gi"
               ephemeral-storage: "6Gi"
-              nvidia.com/a100: "1"
+              nvidia.com/gpu: "1"
           volumeMounts:
             - name: git-repo-code
               mountPath: /code
