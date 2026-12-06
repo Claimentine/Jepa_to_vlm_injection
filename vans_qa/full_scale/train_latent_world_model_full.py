@@ -330,8 +330,9 @@ def evaluate(predictor, get_pair, pids, guidance, device, max_items=None):
     use_pids = pids[:max_items] if max_items else pids
     with torch.no_grad():
         for pid in use_pids:
-            # A slow storage read can time out a decode (killed job-195's step-2000
-            # val): retry once, then leave the item out of the mean.
+            # Skip an item that fails, as training does: a slow decode times out
+            # (killed job-195's step-2000 val) and is retried once; any other error
+            # (job-206: Qwen's rope index hit a mask/token length mismatch) is not.
             m = None
             for attempt in range(2):
                 try:
@@ -340,6 +341,9 @@ def evaluate(predictor, get_pair, pids, guidance, device, max_items=None):
                     break
                 except TimeoutError as e:
                     print(f"[WARN] rev eval {'retry' if attempt == 0 else 'skip'} {pid}: {e}", flush=True)
+                except Exception as e:
+                    print(f"[WARN] rev eval skip {pid}: {type(e).__name__}: {e}", flush=True)
+                    break
             if m is None:
                 continue
             for k in totals:
