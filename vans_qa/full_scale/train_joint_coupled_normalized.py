@@ -588,6 +588,7 @@ def main():
     n_rev_skipped = 0
     seen_exc_types = set()
     recent_fwd_ok = collections.deque(maxlen=200)
+    recent_rev_ok = collections.deque(maxlen=200)
     best_fwd_val_acc = -1.0
     best_rev_val_mse = float("inf")
 
@@ -770,6 +771,15 @@ def main():
                     if exc_name not in seen_exc_types:
                         seen_exc_types.add(exc_name)
                         traceback.print_exc()
+                # Same guard for the reverse direction: job-206/207 skipped every
+                # reverse item for 1,500 steps without stopping.
+                recent_rev_ok.append(rev_ok)
+                if (args.max_fwd_skip_frac < 1 and len(recent_rev_ok) == recent_rev_ok.maxlen
+                        and recent_rev_ok.count(False) > args.max_fwd_skip_frac * recent_rev_ok.maxlen):
+                    raise RuntimeError(
+                        f"{recent_rev_ok.count(False)}/{recent_rev_ok.maxlen} of the last reverse items "
+                        f"were skipped (> --max_fwd_skip_frac {args.max_fwd_skip_frac}) -- the reverse "
+                        "direction isn't training; aborting")
 
                 if not (fwd_ok or rev_ok):
                     # Skips only this pair. The optimizer step (and its DDP

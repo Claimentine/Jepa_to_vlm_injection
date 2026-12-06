@@ -225,6 +225,12 @@ def infer_qwen_teacher_forced_live(args, model, processor, saved, device, past_f
     full_mask = torch.cat([prompt_inputs["attention_mask"], torch.ones_like(answer_ids)], dim=1)
 
     call_inputs = {k: v for k, v in prompt_inputs.items() if k not in ("input_ids", "attention_mask")}
+    # Any other per-token tensor (e.g. mm_token_type_ids, which some transformers
+    # versions return) must cover the answer tokens too, as text (0): left at the
+    # prompt length it broke Qwen's rope index for every item in job-206/207.
+    for k, v in list(call_inputs.items()):
+        if torch.is_tensor(v) and v.dim() == 2 and v.shape == prompt_inputs["input_ids"].shape:
+            call_inputs[k] = torch.cat([v, torch.zeros_like(answer_ids, dtype=v.dtype)], dim=1)
     call_inputs["input_ids"] = full_ids
     call_inputs["attention_mask"] = full_mask
     call_inputs = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in call_inputs.items()}
