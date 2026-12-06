@@ -1,8 +1,9 @@
 # Step 201 (LoRA test A): from job-200's step_1000.pt (v4, frozen-VLM stage 1), add
-# a fresh fp32 VLM LoRA: r 8, alpha 16, lr 1e-4 after a 200-step warmup. LoRA lr x10 over job-196 (2e-6 -> 2e-5), r 8.
+# a fresh fp32 VLM LoRA: r 8, alpha 16, lr 1e-4 after a 200-step warmup. LoRA lr 50x job-196's, r 8.
 # Same data order (--resume_data_position) and lr curve as job-200, which is the
 # no-LoRA control; AdamW restarts here, unlike in job-200.
 # LoRA lr raised 2e-5 -> 1e-4 before start: job-206 at 1e-4 moved the LoRA ~15x more than job-196 at 2e-6 with val unchanged (0.802 at step 1500).
+# GPU: A100 (queued behind job-200/207 on the 2-A100 quota; the L40/A6000 pool sat full).
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -23,9 +24,8 @@ spec:
                   - key: nvidia.com/gpu.product
                     operator: In
                     values:
-                      - NVIDIA-L40
-                      - NVIDIA-L40S
-                      - NVIDIA-RTX-A6000
+                      - NVIDIA-A100-SXM4-80GB
+                      - NVIDIA-A100-80GB-PCIe
                   - key: kubernetes.io/hostname
                     operator: NotIn
                     values:
@@ -99,12 +99,12 @@ spec:
               cpu: "4"
               memory: "28Gi"
               ephemeral-storage: "4Gi"
-              nvidia.com/gpu: "1"
+              nvidia.com/a100: "1"
             limits:
               cpu: "4.8"
               memory: "32Gi"
               ephemeral-storage: "6Gi"
-              nvidia.com/gpu: "1"
+              nvidia.com/a100: "1"
           volumeMounts:
             - name: git-repo-code
               mountPath: /code
