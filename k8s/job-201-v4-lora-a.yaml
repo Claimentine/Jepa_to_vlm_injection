@@ -1,7 +1,8 @@
 # Step 201 (LoRA test A): from job-200's step_1000.pt (v4, frozen-VLM stage 1), add
-# a fresh fp32 VLM LoRA: r 8, alpha 16, lr 2e-5 after a 200-step warmup. LoRA lr x10 over job-196 (2e-6 -> 2e-5), r 8.
+# a fresh fp32 VLM LoRA: r 8, alpha 16, lr 1e-4 after a 200-step warmup. LoRA lr x10 over job-196 (2e-6 -> 2e-5), r 8.
 # Same data order (--resume_data_position) and lr curve as job-200, which is the
 # no-LoRA control; AdamW restarts here, unlike in job-200.
+# LoRA lr raised 2e-5 -> 1e-4 before start: job-206 at 1e-4 moved the LoRA ~15x more than job-196 at 2e-6 with val unchanged (0.802 at step 1500).
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -60,7 +61,7 @@ spec:
                 --grad_clip_norm 1.0 \
                 --grad_accum_steps 2 \
                 --lora_vlm --lora_vlm_r 8 --lora_vlm_alpha 16 \
-                --lr 1e-5 --vlm_lr 2e-5 \
+                --lr 1e-5 --vlm_lr 1e-4 \
                 --lr_schedule two_stage --stage2_start_step 1000 --vlm_warmup_steps 200 \
                 --resume_from /data/raw_data/v4_frozen_lr1e5_runs/step_1000.pt --resume_data_position \
                 --epochs 2 \
