@@ -205,6 +205,13 @@ def load_pair_live(cache_dir, pid, device, qwen_model, qwen_processor, qwen_save
     if "in_clip_relpath" in d.files:
         in_clip_relpath = str(d["in_clip_relpath"])
         video_path = in_clip_relpath if os.path.exists(in_clip_relpath) else None
+    elif "past_clip_path" in d.files:
+        # Ego4D expansion (extract_ego4d_expansion_feats.py): its own past clip,
+        # no frozen vlm_old/vlm_new to fall back on
+        clip_mp4 = str(d["past_clip_path"])
+        with open(clip_mp4[:-len(".mp4")] + ".json") as f:
+            clip_meta = json.load(f)
+        video_path = clip_mp4
     else:
         video_uid = str(d["video_uid"])
         annotation_source = str(d["annotation_source"])
