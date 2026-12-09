@@ -44,8 +44,8 @@ spec:
               trap 'echo "EXIT code=$? at line $LINENO"' EXIT
               echo "node: $NODE_NAME"
               X=vans_qa/full_scale/extract_ego4d_expansion_feats.py
-              "$PY" $X --limit 20 --workers 10
-              "$PY" $X --workers 10
+              "$PY" $X --limit 20 --workers 6
+              "$PY" $X --workers 6
               du -sh /data/vans_work_ego4d_expansion/cache
               echo "SCRIPT_DONE"
           env:
@@ -71,12 +71,12 @@ spec:
               value: decord
           resources:
             requests:
-              cpu: "12"
+              cpu: "4"
               memory: "28Gi"
               ephemeral-storage: "4Gi"
               nvidia.com/a100: "1"
             limits:
-              cpu: "14"
+              cpu: "4.8"
               memory: "32Gi"
               ephemeral-storage: "6Gi"
               nvidia.com/a100: "1"
