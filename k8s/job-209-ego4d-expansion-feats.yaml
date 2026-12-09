@@ -182,12 +182,12 @@ spec:
           resources:
             requests:
               cpu: "8"
-              memory: "28Gi"
+              memory: "16Gi"
               ephemeral-storage: "4Gi"
               nvidia.com/gpu: "1"
             limits:
               cpu: "9"
-              memory: "32Gi"
+              memory: "20Gi"
               ephemeral-storage: "6Gi"
               nvidia.com/gpu: "1"
           volumeMounts:
@@ -293,12 +293,12 @@ spec:
           resources:
             requests:
               cpu: "8"
-              memory: "28Gi"
+              memory: "16Gi"
               ephemeral-storage: "4Gi"
               nvidia.com/gpu: "1"
             limits:
               cpu: "9"
-              memory: "32Gi"
+              memory: "20Gi"
               ephemeral-storage: "6Gi"
               nvidia.com/gpu: "1"
           volumeMounts:
@@ -404,12 +404,12 @@ spec:
           resources:
             requests:
               cpu: "8"
-              memory: "28Gi"
+              memory: "16Gi"
               ephemeral-storage: "4Gi"
               nvidia.com/gpu: "1"
             limits:
               cpu: "9"
-              memory: "32Gi"
+              memory: "20Gi"
               ephemeral-storage: "6Gi"
               nvidia.com/gpu: "1"
           volumeMounts:
