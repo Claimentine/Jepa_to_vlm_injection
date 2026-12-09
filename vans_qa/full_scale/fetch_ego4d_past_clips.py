@@ -124,7 +124,7 @@ def _match_frames(times, seek, ts, first, n):
     return worst
 
 
-def cut_clip(reader, src_path, item, out_mp4, out_json, pad_seconds, crf):
+def cut_clip(reader, src_path, item, out_mp4, out_json, pad_seconds, crf, max_short_side=0):
     import subprocess
 
     import imageio_ffmpeg
@@ -150,11 +150,18 @@ def cut_clip(reader, src_path, item, out_mp4, out_json, pad_seconds, crf):
 
     os.makedirs(os.path.dirname(out_mp4), exist_ok=True)
     tmp_mp4 = out_mp4 + f".tmp.{os.getpid()}.{threading.get_ident()}.mp4"
+    # showinfo stays first so the timestamp check still sees the source frames
+    vf = "showinfo"
+    if max_short_side:
+        s = int(max_short_side)
+        vf += (f",scale='if(lt(iw,ih),min({s},iw),-2)':'if(lt(iw,ih),-2,min({s},ih))'"
+               ":flags=bicubic")
+    vf += ",pad=ceil(iw/2)*2:ceil(ih/2)*2"
     cmd = [
         imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-hide_banner", "-nostats", "-loglevel", "info",
         *(["-ss", f"{seek:.6f}"] if seek is not None else []), "-i", str(src_path),
         "-map", "0:v:0", "-an", "-frames:v", str(n_frames), "-fps_mode", "passthrough",
-        "-vf", "showinfo,pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "-vf", vf,
         "-c:v", "libx264", "-preset", "medium", "-crf", str(crf), "-bf", "0", "-threads", "2",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart", tmp_mp4,
     ]
@@ -171,6 +178,7 @@ def cut_clip(reader, src_path, item, out_mp4, out_json, pad_seconds, crf):
     meta = {
         "pid": item["pid"], "offset_seconds": start_idx / fps, "start_idx": start_idx,
         "end_idx": end_idx, "source_fps": fps, "source_size": size, "crf": crf,
+        "max_short_side": int(max_short_side or 0),
         "check_time_err_ms": time_err * 1000,
     }
     with open(out_json + ".tmp", "w") as f:
@@ -209,7 +217,8 @@ def process_video(uid, items, args):
         for it in todo:
             out_mp4, out_json = clip_paths(args.clips_root, it)
             try:
-                cut_clip(reader, video_path, it, out_mp4, out_json, args.pad_seconds, args.crf)
+                cut_clip(reader, video_path, it, out_mp4, out_json, args.pad_seconds, args.crf,
+                         args.max_short_side)
             except Exception as e:
                 n_err += 1
                 print(f"[CLIP FAIL] {it['pid']}: {type(e).__name__}: {e}", flush=True)
@@ -265,6 +274,8 @@ def main():
     ap.add_argument("--concurrency", type=int, default=8)
     ap.add_argument("--pad_seconds", type=float, default=0.5)
     ap.add_argument("--crf", type=int, default=18, help="x264 CRF for the re-encoded clips (lower = closer to source)")
+    ap.add_argument("--max_short_side", type=int, default=0,
+                    help="downscale clips so the short side is at most this many px (0 = keep source size)")
     ap.add_argument("--limit_videos", type=int, default=None, help="smoke test: only the first N videos")
     ap.add_argument("--passes", type=int, default=2, help="extra passes retry videos that failed")
     ap.add_argument("--verify", type=int, default=0, help="after fetching, decode-check this many clips")
