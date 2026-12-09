@@ -90,6 +90,12 @@ def main():
     ap.add_argument("--workers", type=int, default=8, help="decode threads")
     ap.add_argument("--vjepa_checkpoint", default=os.environ.get("VJEPA2_CKPT", "/data/checkpoints/vjepa2/vitl.pt"))
     ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--write_split_only", action="store_true",
+                    help="extract nothing, just write --out_split from the npz on disk")
+    ap.add_argument("--gpu_preprocess", type=int, default=1,
+                    help="1: resize/normalize on the GPU; 0: ThinkJEPA's CPU preprocess_vjepa_frames")
+    ap.add_argument("--check_preprocess", type=int, default=0,
+                    help="compare GPU vs CPU features on this many pairs, print the gap, exit")
     args = ap.parse_args()
 
     from cache_train.rebuild_causal_cache import (
@@ -98,13 +104,18 @@ def main():
     )
     import torch
 
-    si, sn = (int(x) for x in args.shard.split("/"))
+    # "i/n" or "i,j,k/n": this job takes pairs whose position mod n is in the list
+    s_idx, s_n = args.shard.split("/")
+    sn = int(s_n)
+    si = {int(x) for x in s_idx.split(",")}
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     pairs = [p for f in args.pairs_json if os.path.exists(f) for p in json.load(open(f))]
     order = {part: i for i, part in enumerate(args.parts)}
     pairs = sorted((p for p in pairs if p["part"] in order), key=lambda p: (order[p["part"]], p["pid"]))
-    mine = [p for i, p in enumerate(pairs) if i % sn == si]
+    mine = [p for i, p in enumerate(pairs) if i % sn in si]
+    if args.write_split_only:
+        mine = []
     if args.limit:
         mine = mine[: args.limit]
 
@@ -114,12 +125,42 @@ def main():
     have_clips = [p for p in mine if os.path.exists(clip_base(p, "past") + ".json")
                   and os.path.exists(clip_base(p, "future") + ".json")]
     todo = [p for p in have_clips if not is_valid(out_dir / f"{p['pid']}.npz")]
-    print(f"[INFO] shard {si}/{sn}: {len(mine)} pairs, clips ready {len(have_clips)}, to extract {len(todo)}",
-          flush=True)
+    print(f"[INFO] shard {sorted(si)}/{sn}: {len(mine)} pairs, clips ready {len(have_clips)}, "
+          f"to extract {len(todo)}", flush=True)
+
+    def write_split():
+        split = {part: [] for part in ("train", "val", "test")}
+        for p in pairs:
+            if is_valid(out_dir / f"{p['pid']}.npz"):
+                split[p["part"]].append({"pid": p["pid"]})
+        tmp = args.out_split + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(split, f)
+        os.replace(tmp, args.out_split)
+        print(f"[OK] wrote {args.out_split}: {({k: len(v) for k, v in split.items()})}", flush=True)
+
+    if args.write_split_only:
+        write_split()
+        return
 
     device = torch.device("cuda")
     model = load_vjepa_encoder(Path(args.vjepa_checkpoint), device)
     sha = sha256_file(Path(args.vjepa_checkpoint))
+    from cache_train.rebuild_causal_cache import VJEPA_IMAGE_SIZE
+    from cache_train.video_observation_adapter import resize_short_side_center_crop
+    mean = torch.tensor((0.485, 0.456, 0.406), device=device).view(1, 3, 1, 1)
+    std = torch.tensor((0.229, 0.224, 0.225), device=device).view(1, 3, 1, 1)
+
+    def preprocess_gpu(frames):
+        """preprocess_vjepa_frames' geometry and normalization, run on the GPU:
+        the CPU antialiased resize of full-resolution frames was the bottleneck."""
+        if not args.gpu_preprocess:
+            return preprocess_vjepa_frames(frames)[0]
+        x = torch.from_numpy(frames).to(device).permute(0, 3, 1, 2).float().div_(255.0)
+        x = resize_short_side_center_crop(x, short_side=int(256.0 / 224.0 * VJEPA_IMAGE_SIZE),
+                                          crop_height=VJEPA_IMAGE_SIZE, crop_width=VJEPA_IMAGE_SIZE,
+                                          antialias=True)
+        return x.sub_(mean).div_(std).permute(1, 0, 2, 3).unsqueeze(0).contiguous()
 
     def load(p):
         try:
@@ -129,6 +170,28 @@ def main():
         except Exception as e:
             return p, None, None, e
 
+    if args.check_preprocess:
+        with torch.no_grad():
+            for p in have_clips[: args.check_preprocess]:
+                t = time.time()
+                p, past, fut, err = load(p)
+                if err is not None:
+                    raise err
+                t_dec = time.time() - t
+                t = time.time()
+                cpu = encode_vjepa_clip(model, preprocess_vjepa_frames(past[0])[0], device)
+                torch.cuda.synchronize()
+                t_cpu = time.time() - t
+                t = time.time()
+                gpu = encode_vjepa_clip(model, preprocess_gpu(past[0]), device)
+                torch.cuda.synchronize()
+                t_gpu = time.time() - t
+                cos = float((cpu * gpu).sum() / np.sqrt((cpu ** 2).sum() * (gpu ** 2).sum()))
+                print(f"[CHECK] {p['pid']} frames={past[0].shape} decode2={t_dec:.2f}s cpu_prep+enc={t_cpu:.2f}s "
+                      f"gpu_prep+enc={t_gpu:.2f}s max|diff|={np.abs(cpu - gpu).max():.4f} "
+                      f"mse={((cpu - gpu) ** 2).mean():.2e} feat_var={cpu.var():.3f} cos={cos:.6f}", flush=True)
+        return
+
     n_ok = n_fail = 0
     t0 = time.time()
     with ThreadPoolExecutor(args.workers) as pool, torch.no_grad():
@@ -136,7 +199,7 @@ def main():
             try:
                 if err is not None:
                     raise err
-                feats = [encode_vjepa_clip(model, preprocess_vjepa_frames(fr)[0], device) for fr, _ in (past, fut)]
+                feats = [encode_vjepa_clip(model, preprocess_gpu(fr), device) for fr, _ in (past, fut)]
                 feats = [np.asarray(f.float().cpu() if torch.is_tensor(f) else f).astype(np.float16) for f in feats]
                 atomic_write_npz(out_dir / f"{p['pid']}.npz", {
                     "schema_name": np.asarray("ego4d_expansion_v1"),
@@ -167,15 +230,7 @@ def main():
                 print(f"[{i}/{len(todo)}] ok={n_ok} fail={n_fail} ({rate:.0f} pairs/h)", flush=True)
 
     if sn == 1:
-        split = {part: [] for part in ("train", "val", "test")}
-        for p in pairs:
-            if is_valid(out_dir / f"{p['pid']}.npz"):
-                split[p["part"]].append({"pid": p["pid"]})
-        tmp = args.out_split + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(split, f)
-        os.replace(tmp, args.out_split)
-        print(f"[OK] wrote {args.out_split}: {({k: len(v) for k, v in split.items()})}", flush=True)
+        write_split()
     print(f"[DONE] ok={n_ok} fail={n_fail}", flush=True)
 
 
