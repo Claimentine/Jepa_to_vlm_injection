@@ -13,6 +13,7 @@ when already valid; at the end --out_split lists the pids with a valid npz
 per part. --shard i/n splits the pairs across jobs.
 """
 import argparse
+import collections
 import json
 import os
 import sys
@@ -194,8 +195,23 @@ def main():
 
     n_ok = n_fail = 0
     t0 = time.time()
+    def prefetch(pool, items, depth):
+        """In-order results with at most `depth` decoded pairs in flight
+        (pool.map submits everything up front; decoded frames piled up -> OOM)."""
+        pending = collections.deque()
+        it = iter(items)
+        for p in it:
+            pending.append(pool.submit(load, p))
+            if len(pending) >= depth:
+                break
+        while pending:
+            yield pending.popleft().result()
+            nxt = next(it, None)
+            if nxt is not None:
+                pending.append(pool.submit(load, nxt))
+
     with ThreadPoolExecutor(args.workers) as pool, torch.no_grad():
-        for i, (p, past, fut, err) in enumerate(pool.map(load, todo), start=1):
+        for i, (p, past, fut, err) in enumerate(prefetch(pool, todo, 2 * args.workers), start=1):
             try:
                 if err is not None:
                     raise err
