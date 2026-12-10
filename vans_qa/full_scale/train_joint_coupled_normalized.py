@@ -230,6 +230,9 @@ def main():
     ap.add_argument("--vlm_warmup_steps", type=int, default=0,
                      help="--lr_schedule two_stage: linear warmup of the VLM LoRA lr after "
                           "--stage2_start_step (0 = straight to --vlm_lr)")
+    ap.add_argument("--vlm_lr_decay", choices=["constant", "cosine"], default="constant",
+                     help="--lr_schedule two_stage: after its warmup the VLM LoRA lr stays at --vlm_lr "
+                          "(constant) or follows a cosine to 0 at the last step (cosine)")
     ap.add_argument("--vlm_lr", type=float, default=None,
                      help="separate learning rate for the shared VLM's own LoRA params "
                           "(vlm_lora_params), as its own AdamW param group -- defaults to --lr "
@@ -660,14 +663,20 @@ def main():
             # moments are already warm when they start moving
             if done_steps < s2:
                 return 0.0
-            return 1.0 if vlm_warmup <= 0 else min(1.0, (done_steps - s2 + 1) / vlm_warmup)
+            if vlm_warmup > 0 and done_steps - s2 + 1 < vlm_warmup:
+                return (done_steps - s2 + 1) / vlm_warmup
+            if args.vlm_lr_decay == "constant":
+                return 1.0
+            d0 = s2 + max(0, vlm_warmup - 1)
+            progress = (done_steps - d0) / max(1, total_steps - d0)
+            return 0.5 * (1.0 + math.cos(math.pi * min(max(progress, 0.0), 1.0)))
 
         lambdas = [_scratch_lambda] + ([_vlm_lambda] if len(opt.param_groups) > 1 else [])
         scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambdas)
         if is_main:
             print(f"[INFO] lr_schedule=two_stage: injector/predictor/bridge lr constant until step {s2}, "
                   f"then cosine to 0 at step {total_steps}; VLM LoRA lr 0 until step {s2}, then "
-                  f"{vlm_warmup}-step warmup to --vlm_lr", flush=True)
+                  f"{vlm_warmup}-step warmup to --vlm_lr, then {args.vlm_lr_decay}", flush=True)
         for _ in range(resume_step):
             scheduler.step()
     else:
