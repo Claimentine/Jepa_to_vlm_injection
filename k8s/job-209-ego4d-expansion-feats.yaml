@@ -29,6 +29,8 @@ spec:
                     operator: NotIn
                     values:
                       - node-2-3.sdsc.optiputer.net
+                      - ry-gpu-15.sdsc.optiputer.net
+                      - ucm-fiona01.ucmerced.edu
       containers:
         - name: expansion-feats
           image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
@@ -140,6 +142,8 @@ spec:
                     operator: NotIn
                     values:
                       - node-2-3.sdsc.optiputer.net
+                      - ry-gpu-15.sdsc.optiputer.net
+                      - ucm-fiona01.ucmerced.edu
       containers:
         - name: expansion-feats
           image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
@@ -251,6 +255,8 @@ spec:
                     operator: NotIn
                     values:
                       - node-2-3.sdsc.optiputer.net
+                      - ry-gpu-15.sdsc.optiputer.net
+                      - ucm-fiona01.ucmerced.edu
       containers:
         - name: expansion-feats
           image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
@@ -362,6 +368,8 @@ spec:
                     operator: NotIn
                     values:
                       - node-2-3.sdsc.optiputer.net
+                      - ry-gpu-15.sdsc.optiputer.net
+                      - ucm-fiona01.ucmerced.edu
       containers:
         - name: expansion-feats
           image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
