@@ -38,3 +38,6 @@ __pycache__/
 
 # os
 .DS_Store
+
+# local archive of superseded code (not published)
+_archive_local/

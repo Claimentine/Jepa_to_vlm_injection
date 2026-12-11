@@ -7,8 +7,10 @@
 # broadcast at start; --ddp_check_every 10 compares a weight fingerprint across ranks.
 # Recipe = A (job-201): from job-200's step_1000.pt, LoRA r8/a16, lr 1e-5 / LoRA 1e-4,
 # 200-step LoRA warmup, grad_accum 2, symmetric options, live VLM guidance.
-# Data: forward v4 (unchanged); reverse = qa_split_full + Ego4D step-0 train + expansion
-# train (build_reverse_merged_split.py), val/test = qa_split_full's, as in A.
+# Data: forward v4 (unchanged); reverse = qa_split_full re-assigned BY VIDEO to v4's parts
+# (--forward_split: no video in two parts across the two directions -- qa_split_full's own
+# val/test shared ~520 videos with forward v4 val/test's reverse-train side) + Ego4D step-0
+# train + expansion train. Reverse val/test therefore differ from A's: not comparable to A.
 # Smoke: 60 optimizer steps (1000 -> 1060), tiny val/test (40 items) every 30 steps.
 # conda PVC ruixin-conda-vol (youcook: job-210, vlm2/ddp: job-209 c/d).
 apiVersion: batch/v1
@@ -56,12 +58,13 @@ spec:
               echo "node: $NODE_NAME"
               nvidia-smi --query-gpu=index,name,memory.total --format=csv
               mkdir -p "$RUNS"
-              "$PY" vans_qa/full_scale/build_reverse_merged_split.py
+              "$PY" vans_qa/full_scale/build_reverse_merged_split.py --forward_split /data/raw_data/qa_split_temporal_v4.json \
+                --out_split /data/raw_data/qa_split_reverse_merged_v4.json --out_cache /data/vans_work/rev_cache_merged_v4
               "$PY" -m torch.distributed.run --standalone --nproc_per_node=2 \
                 vans_qa/full_scale/train_joint_coupled_normalized.py \
                 --qa_split /data/raw_data/qa_split_temporal_v4.json \
-                --cache_dir /data/vans_work/rev_cache_merged_v1 \
-                --rev_qa_split /data/raw_data/qa_split_reverse_merged_v1.json \
+                --cache_dir /data/vans_work/rev_cache_merged_v4 \
+                --rev_qa_split /data/raw_data/qa_split_reverse_merged_v4.json \
                 --disable_norm \
                 --cycle_loss_weight 0 \
                 --bridge_hidden_dim 2048 \

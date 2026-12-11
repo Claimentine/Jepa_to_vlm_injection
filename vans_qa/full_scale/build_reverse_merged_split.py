@@ -11,6 +11,16 @@ Ego4D sources: the step-0 cache (qa_split_ego4d_reverse_videosplit.json over
 cache_narration/ + cache_goalstep/) and the expansion features
 (extract_ego4d_expansion_feats.py; part from the expansion pairs files).
 Only npz that exist are listed, so rerun it after more features land.
+
+--forward_split (e.g. qa_split_temporal_v4.json): re-assign the base pairs by
+VIDEO to the forward split's parts instead of keeping the base split's own
+parts. The joint trainer's two directions share the VLM LoRA and the reverse
+pass feeds each clip plus its correct caption through the VLM, so a reverse
+TRAIN clip from a forward val/test video leaks that video (and answer) into
+forward evaluation, and vice versa. With this flag a base pair whose video is
+in the forward split's val/test lands in reverse val/test, and every other
+base pair (forward-train videos, or videos the forward split never uses)
+lands in train. The video id is the pid before "__" (VANS/COIN clip pids).
 """
 import argparse
 import collections
@@ -32,6 +42,8 @@ def main():
     ap.add_argument("--exp_cache", default=f"{EX}/cache")
     ap.add_argument("--out_split", default=f"{R}/qa_split_reverse_merged_v1.json")
     ap.add_argument("--out_cache", default="/data/vans_work/rev_cache_merged_v1")
+    ap.add_argument("--forward_split", default=None,
+                    help="re-assign the base pairs by video to this forward split's parts (see docstring)")
     args = ap.parse_args()
 
     base = json.load(open(args.base_split))
@@ -39,13 +51,41 @@ def main():
     src = {}  # pid -> npz path
     stats = collections.Counter()
 
+    video_of = lambda pid: pid.split("__")[0]  # noqa: E731
+    fwd_part = {}
+    if args.forward_split:
+        for part, rows in json.load(open(args.forward_split)).items():
+            for r in rows:
+                v = video_of(r["pid"])
+                if fwd_part.setdefault(v, part) != part:
+                    raise RuntimeError(f"forward split has video {v} in both {fwd_part[v]} and {part}")
+
     base_files = set(os.listdir(args.base_cache))
-    for part in ("train", "val", "test"):
-        for r in base.get(part, []):
-            if f"{r['pid']}.npz" in base_files:
-                out[part].append({"pid": r["pid"]})
-                src[r["pid"]] = os.path.join(args.base_cache, f"{r['pid']}.npz")
+    for old_part in ("train", "val", "test"):
+        for r in base.get(old_part, []):
+            if f"{r['pid']}.npz" not in base_files:
+                stats["base_missing_npz"] += 1
+                continue
+            part = old_part
+            if args.forward_split:
+                part = fwd_part.get(video_of(r["pid"]), "train")
+                if part not in ("train", "val", "test"):
+                    part = "train"
+                stats[f"base_{old_part}->{part}"] += 1
+            else:
                 stats[f"base_{part}"] += 1
+            out[part].append({"pid": r["pid"]})
+            src[r["pid"]] = os.path.join(args.base_cache, f"{r['pid']}.npz")
+    if args.forward_split:
+        # the check this flag exists for
+        for part in ("train", "val", "test"):
+            rv = {video_of(r["pid"]) for r in out[part]}
+            for fp in ("train", "val", "test"):
+                if fp != part:
+                    n = sum(1 for v in rv if fwd_part.get(v) == fp)
+                    if n:
+                        raise RuntimeError(f"reverse {part} still has {n} videos of forward {fp}")
+        print("[merged] base pairs re-assigned by forward video: no video crosses parts", flush=True)
 
     def add(pid, part, path):
         if pid in src:
