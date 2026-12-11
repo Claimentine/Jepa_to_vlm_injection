@@ -57,8 +57,10 @@ forward+backward on its own data shard (regular autograd, no wrapper), then
 every trainable parameter's .grad is manually all-reduced (averaged) across
 ranks before optimizer.step() -- functionally identical to what DDP does
 internally, just done explicitly so it doesn't depend on which specific
-method call produced the gradient. Every rank always all-reduces the SAME
-fixed, ordered parameter list (injector + predictor + bridge) each step,
+method call produced the gradient (sync_step: bucketed, and weighted by the
+number of pairs that trained on each rank; the trainable weights, VLM LoRA
+included, are broadcast from rank 0 first). Every rank always all-reduces the SAME
+fixed, ordered parameter list (injector + predictor + bridge + VLM LoRA) each step,
 substituting a zero tensor for any parameter this rank's own item(s) didn't
 happen to touch (e.g. an unused film/adaln branch, or one direction's item
 failing to load) -- required so the collective call sequence matches across
@@ -148,17 +150,74 @@ def setup_ddp():
     return rank, world_size, local_rank
 
 
-def sync_gradients(params, world_size):
-    """Manual DDP: all-reduce (average) every trainable parameter's grad,
-    across a FIXED, identically-ordered list on every rank. Any parameter
-    this rank's step didn't touch gets a zero placeholder first, so every
-    rank calls all_reduce on the exact same sequence of tensors regardless
-    of which sub-branches (film/adaln, forward vs. reverse) fired locally."""
+BUCKET_NUMEL = 32 * 1024 * 1024
+
+
+def _buckets(tensors):
+    """Consecutive same-dtype runs of at most BUCKET_NUMEL elements, in list order
+    (identical on every rank because the parameter list is)."""
+    out, cur, n = [], [], 0
+    for t in tensors:
+        if cur and (t.dtype != cur[0].dtype or n + t.numel() > BUCKET_NUMEL):
+            out.append(cur)
+            cur, n = [], 0
+        cur.append(t)
+        n += t.numel()
+    if cur:
+        out.append(cur)
+    return out
+
+
+def broadcast_params(params):
+    """Every rank starts from rank 0's weights. The VLM LoRA's A matrices are
+    Kaiming-initialised with no shared seed, so without this each rank would
+    train a different model."""
+    for bucket in _buckets([p.data for p in params]):
+        flat = torch._utils._flatten_dense_tensors(bucket)
+        dist.broadcast(flat, src=0)
+        for t, f in zip(bucket, torch._utils._unflatten_dense_tensors(flat, bucket)):
+            t.copy_(f)
+
+
+def sync_step(params, n_ok_local, loss_sums, device):
+    """One optimizer step's collectives, called by every rank every step.
+
+    Each rank's .grad holds the SUM of its successful pairs' gradients. One
+    small all-reduce gathers [pairs, fwd_loss sum, fwd count, rev_loss sum, rev
+    count] over ranks; the bucketed grad all-reduce then divides by the global
+    pair count, so the update is the mean over every pair that trained this
+    step on any rank. A rank whose pairs all failed still takes part (with
+    zero grads), so the collectives never fall out of step.
+    Returns (global pairs, global stats dict)."""
+    stats = torch.tensor([float(n_ok_local)] + [float(x) for x in loss_sums], device=device, dtype=torch.float64)
+    dist.all_reduce(stats)
+    total = stats[0].item()
+    grads = []
     for p in params:
         if p.grad is None:
             p.grad = torch.zeros_like(p)
-        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
-        p.grad.div_(world_size)
+        grads.append(p.grad)
+    for bucket in _buckets(grads):
+        flat = torch._utils._flatten_dense_tensors(bucket)
+        dist.all_reduce(flat)
+        flat.div_(max(total, 1.0))
+        for g, f in zip(bucket, torch._utils._unflatten_dense_tensors(flat, bucket)):
+            g.copy_(f)
+    s = stats.tolist()
+    return total, {"fwd_loss": s[1] / s[2] if s[2] else None, "n_fwd": int(s[2]),
+                   "rev_loss": s[3] / s[4] if s[4] else None, "n_rev": int(s[4])}
+
+
+def params_fingerprint(params):
+    """Float64 sums of the trainable weights (whole list, and a strided
+    sample); identical on every rank iff the replicas are identical."""
+    total = torch.zeros((), dtype=torch.float64, device=params[0].device)
+    sampled = torch.zeros((), dtype=torch.float64, device=params[0].device)
+    for i, p in enumerate(params):
+        d = p.detach().double()
+        total += d.sum()
+        sampled += d.flatten()[:: 997].abs().sum() * (i + 1)
+    return torch.stack([total, sampled])
 
 
 class LossNormalizer:
@@ -230,6 +289,9 @@ def main():
     ap.add_argument("--vlm_warmup_steps", type=int, default=0,
                      help="--lr_schedule two_stage: linear warmup of the VLM LoRA lr after "
                           "--stage2_start_step (0 = straight to --vlm_lr)")
+    ap.add_argument("--ddp_check_every", type=int, default=0,
+                     help="DDP: every N optimizer steps, compare a fingerprint of the trainable weights "
+                          "across ranks and abort if the replicas differ (0 = off)")
     ap.add_argument("--vlm_lr_decay", choices=["constant", "cosine"], default="constant",
                      help="--lr_schedule two_stage: after its warmup the VLM LoRA lr stays at --vlm_lr "
                           "(constant) or follows a cosine to 0 at the last step (cosine)")
@@ -567,6 +629,14 @@ def main():
         # -- only add this group when --lora_vlm actually produced params.
         opt_param_groups.append({"params": vlm_lora_params, "lr": vlm_lr})
     opt = torch.optim.AdamW(opt_param_groups)
+    if is_ddp():
+        broadcast_params(all_params)
+        fp = params_fingerprint(all_params)
+        fps = [torch.zeros_like(fp) for _ in range(world_size)]
+        dist.all_gather(fps, fp)
+        if is_main:
+            print(f"[DDP] world_size={world_size}: broadcast {len(all_params)} trainable tensors from rank 0; "
+                  f"fingerprints {[f.tolist() for f in fps]}", flush=True)
     n_fwd_params = sum(p.numel() for p in injector.parameters() if p.requires_grad)
     n_rev_params = sum(p.numel() for p in predictor.parameters() if p.requires_grad)
     n_bridge_params = sum(p.numel() for p in bridge.parameters() if p.requires_grad)
@@ -854,20 +924,31 @@ def main():
                 n_ok += 1
                 micro_logs.append(log_entry)
 
-            if n_ok == 0:
-                continue
-            # Mean over the pairs that actually contributed (a skipped pair
-            # adds nothing), so the update scale doesn't depend on skips.
-            if n_ok > 1:
-                for p in all_params:
-                    if p.grad is not None:
-                        p.grad.div_(n_ok)
+            if is_ddp():
+                # Every rank joins every step's collectives, even with n_ok == 0.
+                fl = [m["fwd_loss"] for m in micro_logs if "fwd_loss" in m]
+                rl = [m["rev_loss"] for m in micro_logs if "rev_loss" in m]
+                total_ok, gstats = sync_step(all_params, n_ok, [sum(fl), len(fl), sum(rl), len(rl)], device)
+                if total_ok == 0:
+                    opt.zero_grad()
+                    continue
+            else:
+                if n_ok == 0:
+                    continue
+                # Mean over the pairs that actually contributed (a skipped pair
+                # adds nothing), so the update scale doesn't depend on skips.
+                if n_ok > 1:
+                    for p in all_params:
+                        if p.grad is not None:
+                            p.grad.div_(n_ok)
             log_entry = {"step": step + 1, "epoch": epoch, "n_micro_ok": n_ok}
             for key in sorted({k for m in micro_logs for k in m}):
                 vals = [m[key] for m in micro_logs if key in m]
                 log_entry[key] = sum(vals) / len(vals)
             if is_ddp():
-                sync_gradients(all_params, world_size)
+                # rank 0's own pairs stay under fwd_loss/rev_loss; these are over all ranks
+                log_entry.update({"n_pairs_all_ranks": int(total_ok), "fwd_loss_all_ranks": gstats["fwd_loss"],
+                                  "rev_loss_all_ranks": gstats["rev_loss"]})
             if args.grad_clip_norm > 0:
                 # Per param group: one global norm let the VLM LoRA's large
                 # gradients (pre-clip norm 10-55 vs ~1-2) shrink the injector's
@@ -881,6 +962,17 @@ def main():
             if scheduler is not None:
                 scheduler.step()
             step += 1
+            if is_ddp() and args.ddp_check_every and step % args.ddp_check_every == 0:
+                fp = params_fingerprint(all_params)
+                fps = [torch.zeros_like(fp) for _ in range(world_size)]
+                dist.all_gather(fps, fp)
+                diff = max(float((f - fps[0]).abs().max()) for f in fps)
+                log_entry["ddp_weight_diff"] = diff
+                if is_main:
+                    print(f"[DDP] step {step}: weight fingerprint {fps[0].tolist()} max diff across "
+                          f"{world_size} ranks = {diff:.3e}", flush=True)
+                if diff != 0.0:
+                    raise RuntimeError(f"DDP replicas diverged at step {step} (fingerprint diff {diff})")
             log_entry["lr"] = opt.param_groups[0]["lr"]
             if len(opt.param_groups) > 1:
                 log_entry["vlm_lr"] = opt.param_groups[1]["lr"]

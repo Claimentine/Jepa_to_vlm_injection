@@ -1,0 +1,154 @@
+# Step 211: DDP smoke test of experiment A's recipe on 2 A100s (one pod, torchrun, one rank
+# per GPU), with the larger reverse training set. Each rank trains on its own shard
+# ([rank::world_size] of the same shuffled list); every step the gradients of all
+# trainable params (injector, predictor, bridge, VLM LoRA) are all-reduced and averaged
+# over the pairs that trained on any rank, so all ranks apply the same update to one
+# model. Rank 0's weights (incl. the randomly initialised LoRA A matrices) are
+# broadcast at start; --ddp_check_every 10 compares a weight fingerprint across ranks.
+# Recipe = A (job-201): from job-200's step_1000.pt, LoRA r8/a16, lr 1e-5 / LoRA 1e-4,
+# 200-step LoRA warmup, grad_accum 2, symmetric options, live VLM guidance.
+# Data: forward v4 (unchanged); reverse = qa_split_full + Ego4D step-0 train + expansion
+# train (build_reverse_merged_split.py), val/test = qa_split_full's, as in A.
+# Smoke: 60 optimizer steps (1000 -> 1060), tiny val/test (40 items) every 30 steps.
+# conda PVC ruixin-conda-vol (youcook: job-210, vlm2/ddp: job-209 c/d).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ruixin-v4-ddp-smoke
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: topology.kubernetes.io/region
+                    operator: In
+                    values:
+                      - us-west
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values:
+                      - NVIDIA-A100-SXM4-80GB
+                      - NVIDIA-A100-80GB-PCIe
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values:
+                      - node-2-3.sdsc.optiputer.net
+      containers:
+        - name: v4-ddp-smoke
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command:
+            - "bash"
+          args:
+            - "-c"
+            - |
+              set -euo pipefail
+              PY=/home/jovyan/conda-envs/qwen3vl/bin/python
+              REPO=/code/Jepa_to_vlm_injection
+              RUNS=/data/raw_data/v4_ddp_smoke_runs
+              cd "$REPO"
+              mkdir -p "$VANS_WORK_ROOT"
+              ln -sfn /data/hf_data/vans_injection_backup "$VANS_WORK_ROOT/clips"
+              ln -sfn /data/hf_data/vans_injection_backup "$VANS_WORK_ROOT/vjepa_cache_full"
+              echo "node: $NODE_NAME"
+              nvidia-smi --query-gpu=index,name,memory.total --format=csv
+              mkdir -p "$RUNS"
+              "$PY" vans_qa/full_scale/build_reverse_merged_split.py
+              "$PY" -m torch.distributed.run --standalone --nproc_per_node=2 \
+                vans_qa/full_scale/train_joint_coupled_normalized.py \
+                --qa_split /data/raw_data/qa_split_temporal_v4.json \
+                --cache_dir /data/vans_work/rev_cache_merged_v1 \
+                --rev_qa_split /data/raw_data/qa_split_reverse_merged_v1.json \
+                --disable_norm \
+                --cycle_loss_weight 0 \
+                --bridge_hidden_dim 2048 \
+                --live_vlm \
+                --symmetric_options \
+                --grad_clip_norm 1.0 \
+                --grad_accum_steps 2 \
+                --lora_vlm --lora_vlm_r 8 --lora_vlm_alpha 16 \
+                --lr 1e-5 --vlm_lr 1e-4 \
+                --lr_schedule two_stage --stage2_start_step 1000 --vlm_warmup_steps 200 \
+                --resume_from /data/raw_data/v4_frozen_lr1e5_runs/step_1000.pt \
+                --epochs 2 \
+                --max_steps 1060 \
+                --val_every_steps 30 \
+                --save_every_steps 30 \
+                --max_val_items 40 \
+                --max_test_items 40 \
+                --ddp_check_every 10 \
+                --out_dir "$RUNS" 2>&1 \
+                | tee -a "$RUNS/full_run.log"
+              echo "SCRIPT_DONE"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: VANS_ROOT
+              value: /data
+            - name: VANS_WORK_ROOT
+              value: /data/vans_work
+            - name: THINKJEPA_ROOT
+              value: /home/jovyan/ThinkJEPA
+            - name: HF_HOME
+              value: /data/hf_cache
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: FORCE_QWENVL_VIDEO_READER
+              value: decord
+          resources:
+            requests:
+              cpu: "8"
+              memory: "28Gi"
+              ephemeral-storage: "4Gi"
+              nvidia.com/a100: "2"
+            limits:
+              cpu: "9.6"
+              memory: "32Gi"
+              ephemeral-storage: "6Gi"
+              nvidia.com/a100: "2"
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /code
+            - name: conda-storage
+              mountPath: /home/jovyan
+            - name: data-storage
+              mountPath: /data
+      initContainers:
+        - name: init-clone-repo
+          image: alpine/git
+          resources:
+            requests: {cpu: "1", memory: "2Gi", ephemeral-storage: "1Gi"}
+            limits: {cpu: "1", memory: "2Gi", ephemeral-storage: "1200Mi"}
+          args:
+            - clone
+            - --single-branch
+            - https://github.com/Claimentine/Jepa_to_vlm_injection.git
+            - /opt/repo/Jepa_to_vlm_injection
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /opt/repo
+      volumes:
+        - name: git-repo-code
+          emptyDir: {}
+        - name: conda-storage
+          persistentVolumeClaim:
+            claimName: ruixin-conda-vol
+        - name: data-storage
+          persistentVolumeClaim:
+            claimName: jepa-vlm-injection-data-vol
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      restartPolicy: Never
+
+# Apply with:
+#   kubectl apply -f job-211-v4-ddp-smoke.yaml -n williamli-scvl
