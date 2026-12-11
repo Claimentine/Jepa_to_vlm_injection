@@ -7,7 +7,9 @@
 # available" (GPU arch unsupported by the env's torch build) while the job reported success.
 # Then, on A100 nodes with driver 620.70.10, the vlm2 and ddp conda envs failed CUDA init
 # ("cudaGetDeviceCount ... Error 919") on three nodes; c/d now use the youcook and base envs,
-# which ran on A100 the same day (job-210, job-211).
+# which ran on A100 the same day (job-210, job-211). The official pytorch:2.5.1-cuda12.4 image
+# fails the same way on node-1-3, so it is those A100 nodes' driver (620.70.10), not our envs:
+# c/d back on generic GPUs (8 CPU), known-bad nodes excluded.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -241,11 +243,6 @@ spec:
       restartPolicy: Never
 
 ---
-# Step 209: frozen V-JEPA2 features for the Ego4D expansion pairs, 4 shards (pair position
-# mod 10). The single 4-CPU A100 run was decode-bound (~360 pairs/h, GPU idle), so
-# shard a (1/10) stays on the A100 and b/c/d (3/10 each) go to any GPU with 8 CPUs (16 did not schedule).
-# Each shard needs its own conda PVC (RWO). Finished pids are skipped; rerun after
-# job-208 to pick up the rest, then run with --write_split_only once.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -263,11 +260,10 @@ spec:
                     operator: In
                     values:
                       - us-west
-                  - key: nvidia.com/gpu.product
-                    operator: In
+                  - key: nvidia.com/gpu.memory
+                    operator: Gt
                     values:
-                      - NVIDIA-A100-SXM4-80GB
-                      - NVIDIA-A100-80GB-PCIe
+                      - "10000"
                   - key: kubernetes.io/hostname
                     operator: NotIn
                     values:
@@ -293,7 +289,7 @@ spec:
               echo "node: $NODE_NAME"
               nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader || true
               X=vans_qa/full_scale/extract_ego4d_expansion_feats.py
-              "$PY" $X --workers 6 --shard 4,5,6/10
+              "$PY" $X --workers 8 --shard 4,5,6/10
               echo "SCRIPT_DONE"
           env:
             - name: NODE_NAME
@@ -318,15 +314,15 @@ spec:
               value: decord
           resources:
             requests:
-              cpu: "4"
-              memory: "28Gi"
+              cpu: "8"
+              memory: "16Gi"
               ephemeral-storage: "4Gi"
-              nvidia.com/a100: "1"
+              nvidia.com/gpu: "1"
             limits:
-              cpu: "4.8"
-              memory: "32Gi"
+              cpu: "9"
+              memory: "20Gi"
               ephemeral-storage: "6Gi"
-              nvidia.com/a100: "1"
+              nvidia.com/gpu: "1"
           volumeMounts:
             - name: git-repo-code
               mountPath: /code
@@ -363,11 +359,6 @@ spec:
       restartPolicy: Never
 
 ---
-# Step 209: frozen V-JEPA2 features for the Ego4D expansion pairs, 4 shards (pair position
-# mod 10). The single 4-CPU A100 run was decode-bound (~360 pairs/h, GPU idle), so
-# shard a (1/10) stays on the A100 and b/c/d (3/10 each) go to any GPU with 8 CPUs (16 did not schedule).
-# Each shard needs its own conda PVC (RWO). Finished pids are skipped; rerun after
-# job-208 to pick up the rest, then run with --write_split_only once.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -385,11 +376,10 @@ spec:
                     operator: In
                     values:
                       - us-west
-                  - key: nvidia.com/gpu.product
-                    operator: In
+                  - key: nvidia.com/gpu.memory
+                    operator: Gt
                     values:
-                      - NVIDIA-A100-SXM4-80GB
-                      - NVIDIA-A100-80GB-PCIe
+                      - "10000"
                   - key: kubernetes.io/hostname
                     operator: NotIn
                     values:
@@ -415,7 +405,7 @@ spec:
               echo "node: $NODE_NAME"
               nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader || true
               X=vans_qa/full_scale/extract_ego4d_expansion_feats.py
-              "$PY" $X --workers 6 --shard 7,8,9/10
+              "$PY" $X --workers 8 --shard 7,8,9/10
               echo "SCRIPT_DONE"
           env:
             - name: NODE_NAME
@@ -440,15 +430,15 @@ spec:
               value: decord
           resources:
             requests:
-              cpu: "4"
-              memory: "28Gi"
+              cpu: "8"
+              memory: "16Gi"
               ephemeral-storage: "4Gi"
-              nvidia.com/a100: "1"
+              nvidia.com/gpu: "1"
             limits:
-              cpu: "4.8"
-              memory: "32Gi"
+              cpu: "9"
+              memory: "20Gi"
               ephemeral-storage: "6Gi"
-              nvidia.com/a100: "1"
+              nvidia.com/gpu: "1"
           volumeMounts:
             - name: git-repo-code
               mountPath: /code
