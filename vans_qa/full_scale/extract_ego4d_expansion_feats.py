@@ -241,6 +241,10 @@ def main():
                 print(f"[FAIL] {p['pid']}: {type(e).__name__}: {e}", flush=True)
                 if n_fail <= 3:
                     traceback.print_exception(e)
+                if n_ok == 0 and n_fail >= 50:
+                    # e.g. "no kernel image is available" on a GPU this torch build doesn't
+                    # support: job-209c/d "completed" with 0 of 20k pairs extracted
+                    raise RuntimeError(f"the first {n_fail} pairs all failed; aborting") from e
             if i % 200 == 0 or i == len(todo):
                 rate = i / max(1e-9, time.time() - t0) * 3600
                 print(f"[{i}/{len(todo)}] ok={n_ok} fail={n_fail} ({rate:.0f} pairs/h)", flush=True)
