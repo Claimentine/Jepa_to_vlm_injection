@@ -6,7 +6,7 @@
 # model. Rank 0's weights (incl. the randomly initialised LoRA A matrices) are
 # broadcast at start; --ddp_check_every 10 compares a weight fingerprint across ranks.
 # Recipe = A (job-201): from job-200's step_1000.pt, LoRA r8/a16, lr 1e-5 / LoRA 1e-4,
-# 200-step LoRA warmup, grad_accum 2, symmetric options, live VLM guidance.
+# 200-step LoRA warmup, grad_accum 2, symmetric options, live VLM guidance; plus VLM LoRA dropout 0.05.
 # Data: forward v4 (unchanged); reverse = qa_split_full re-assigned BY VIDEO to v4's parts
 # (--forward_split: no video in two parts across the two directions -- qa_split_full's own
 # val/test shared ~520 videos with forward v4 val/test's reverse-train side) + Ego4D step-0
@@ -72,7 +72,7 @@ spec:
                 --symmetric_options \
                 --grad_clip_norm 1.0 \
                 --grad_accum_steps 2 \
-                --lora_vlm --lora_vlm_r 8 --lora_vlm_alpha 16 \
+                --lora_vlm --lora_vlm_r 8 --lora_vlm_alpha 16 --lora_vlm_dropout 0.05 \
                 --lr 1e-5 --vlm_lr 1e-4 \
                 --lr_schedule two_stage --stage2_start_step 1000 --vlm_warmup_steps 200 \
                 --resume_from /data/raw_data/v4_frozen_lr1e5_runs/step_1000.pt \

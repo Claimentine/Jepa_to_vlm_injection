@@ -206,6 +206,19 @@ def freeze_all_except_lora(module):
         p.requires_grad_("lora_A" in name or "lora_B" in name)
 
 
+def set_lora_dropout(module, active):
+    """Switch only the LoRA adapters' own dropout layers on/off, whatever mode the
+    host model is in. The joint trainer keeps the frozen VLM in eval() -- so its
+    own dropout stays off -- and nn.Dropout does nothing in eval mode, which made
+    --lora_vlm_dropout a silent no-op. Returns how many dropout layers were set."""
+    n = 0
+    for m in module.modules():
+        if isinstance(m, (LoRALinear, LoRAMultiheadAttention)) and isinstance(m.dropout, nn.Dropout):
+            m.dropout.train(active)
+            n += 1
+    return n
+
+
 def lora_trainable_param_count(module):
     return sum(p.numel() for p in module.parameters() if p.requires_grad)
 

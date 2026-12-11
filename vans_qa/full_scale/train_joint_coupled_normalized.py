@@ -118,6 +118,7 @@ from common.jepa_injection_model import (  # noqa: E402
 from common.cross_modal_bridge import CrossModalBridge, ForwardingAdapter  # noqa: E402
 from common.lora import (  # noqa: E402
     apply_lora_to_all_layers, freeze_all_except_lora, load_lora_state_dict, lora_trainable_param_count,
+    set_lora_dropout,
     lora_state_dict,
 )
 
@@ -150,6 +151,7 @@ def setup_ddp():
     return rank, world_size, local_rank
 
 
+VAL_SEED_OFFSET = 7919  # validation's own option-order seed: args.seed + this
 BUCKET_NUMEL = 32 * 1024 * 1024
 
 
@@ -333,6 +335,10 @@ def main():
                      help="abort if more than this fraction of the last 200 forward items were skipped "
                           "(decode/memory errors). job-182 ran 22h with every forward item failing on "
                           "host-memory errors and only the reverse direction training. 1 disables.")
+    ap.add_argument("--max_rev_skip_frac", type=float, default=0.2,
+                     help="the same guard for the reverse direction: abort if more than this fraction "
+                          "of the last 200 reverse items were skipped (job-206/207 skipped every reverse "
+                          "item for 1,500 steps). 1 disables.")
     ap.add_argument("--no_jepa_injection", action="store_true",
                      help="ablation control: unregister the decoder-layer injection hooks, so the "
                           "VLM scores the forward QA with no JEPA condition, in training AND validation. "
@@ -519,6 +525,13 @@ def main():
         return rev.load_pair(args.cache_dir, pid, device)
 
     model.eval()
+    # The VLM stays in eval(); only the LoRA adapters' dropout trains (--lora_vlm_dropout).
+    lora_dropout_on = bool(args.lora_vlm and args.lora_vlm_dropout > 0)
+    if lora_dropout_on:
+        n_do = set_lora_dropout(model, True)
+        if is_main:
+            print(f"[INFO] VLM LoRA dropout p={args.lora_vlm_dropout} active in training on {n_do} adapters "
+                  f"(off during validation/test)", flush=True)
     hidden_size = model.config.text_config.hidden_size
     n_tokens = 64
     placeholder_id = processor.tokenizer.pad_token_id
@@ -648,7 +661,15 @@ def main():
     normalizer = LossNormalizer(decay=args.loss_norm_decay, disabled=args.disable_norm)
 
     log_f = open(os.path.join(run_dir, "train_log.jsonl"), "a" if args.resume_from else "w") if is_main else None
-    rng = random.Random(args.seed)
+    # Separate generators, so one consumer can't shift another's sequence:
+    # data_rng only shuffles the training lists each epoch (so --resume_data_position
+    # can replay it exactly), option_rng only orders the A/B options of training items
+    # (per rank), and every validation draws its option order from a fresh
+    # Random(seed + VAL_SEED_OFFSET), so all validations score the same prompts.
+    # Before the split one shared rng did all three: option orders and validations
+    # consumed it between epoch shuffles.
+    data_rng = random.Random(args.seed)
+    option_rng = random.Random(args.seed * 1000 + 1 + rank)
     step = resume_step
     n_fwd_skipped = 0
     n_rev_skipped = 0
@@ -747,8 +768,8 @@ def main():
 
     opt.zero_grad()
     for epoch in range(start_epoch + args.epochs if args.resume_data_position else args.epochs):
-        rng.shuffle(my_fwd_train)
-        rng.shuffle(my_rev_train)
+        data_rng.shuffle(my_fwd_train)
+        data_rng.shuffle(my_rev_train)
         if epoch < start_epoch:
             continue  # already trained on by the checkpoint's run
         first_opt_i = start_opt_i if epoch == start_epoch else 0
@@ -772,7 +793,7 @@ def main():
                     if cached is not None:
                         inputs, correct_letter = cached
                     else:
-                        option_lines, correct_letter = fwd.build_option_block(fwd_item, rng)
+                        option_lines, correct_letter = fwd.build_option_block(fwd_item, option_rng)
                         prompt_text = fwd.build_prompt_text(fwd_item["question"], option_lines)
                         handle = fwd.start_decode(fwd_item["in_clip"], prompt_text)
                         decoded = fwd.finish_decode(handle)
@@ -849,11 +870,11 @@ def main():
                 # Same guard for the reverse direction: job-206/207 skipped every
                 # reverse item for 1,500 steps without stopping.
                 recent_rev_ok.append(rev_ok)
-                if (args.max_fwd_skip_frac < 1 and len(recent_rev_ok) == recent_rev_ok.maxlen
-                        and recent_rev_ok.count(False) > args.max_fwd_skip_frac * recent_rev_ok.maxlen):
+                if (args.max_rev_skip_frac < 1 and len(recent_rev_ok) == recent_rev_ok.maxlen
+                        and recent_rev_ok.count(False) > args.max_rev_skip_frac * recent_rev_ok.maxlen):
                     raise RuntimeError(
                         f"{recent_rev_ok.count(False)}/{recent_rev_ok.maxlen} of the last reverse items "
-                        f"were skipped (> --max_fwd_skip_frac {args.max_fwd_skip_frac}) -- the reverse "
+                        f"were skipped (> --max_rev_skip_frac {args.max_rev_skip_frac}) -- the reverse "
                         "direction isn't training; aborting")
 
                 if not (fwd_ok or rev_ok):
@@ -994,8 +1015,11 @@ def main():
                 print(f"[epoch {epoch} step {step}] saved checkpoint -> step_{step}.pt", flush=True)
 
             if is_main and step % args.val_every_steps == 0:
+                if lora_dropout_on:
+                    set_lora_dropout(model, False)
                 fwd_val_tally = fwd.evaluate_logprob(
-                    model, processor, hook, injector, fwd_val, "cross_attn", n_tokens, placeholder_id, device, rng,
+                    model, processor, hook, injector, fwd_val, "cross_attn", n_tokens, placeholder_id, device,
+                    random.Random(args.seed + VAL_SEED_OFFSET),
                     symmetric=args.symmetric_options,
                 )
                 print(f"[epoch {epoch} step {step}] forward val: {fwd_val_tally.summary_str()}", flush=True)
@@ -1027,6 +1051,8 @@ def main():
                     if args.lora_vlm:
                         ckpt_rev["vlm_lora_state"] = lora_state_dict(model)
                     torch.save(ckpt_rev, os.path.join(run_dir, "best_reverse.pt"))
+                if lora_dropout_on:
+                    set_lora_dropout(model, True)
 
             # `step` is incremented identically on every rank (all ranks run
             # the same n_steps_per_epoch in lockstep -- see the known,
@@ -1057,6 +1083,7 @@ def main():
             break
 
     if is_main:
+        set_lora_dropout(model, False)
         best_reverse_path = os.path.join(run_dir, "best_reverse.pt")
         if os.path.exists(best_reverse_path):
             # Restore everything the best checkpoint's reverse path ran with:
