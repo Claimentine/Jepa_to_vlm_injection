@@ -34,6 +34,7 @@ spec:
                       - ry-gpu-15.sdsc.optiputer.net
                       - ucm-fiona01.ucmerced.edu
                       - node-2-2.sdsc.optiputer.net
+                      - node-1-4.sdsc.optiputer.net
       containers:
         - name: expansion-feats
           image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
@@ -49,6 +50,7 @@ spec:
               exec > >(tee -a "$LOG") 2>&1
               trap 'echo "EXIT code=$? at line $LINENO"' EXIT
               echo "node: $NODE_NAME"
+              nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader || true
               X=vans_qa/full_scale/extract_ego4d_expansion_feats.py
               "$PY" $X --workers 6 --shard 0/10
               echo "SCRIPT_DONE"
@@ -148,6 +150,7 @@ spec:
                       - ry-gpu-15.sdsc.optiputer.net
                       - ucm-fiona01.ucmerced.edu
                       - node-2-2.sdsc.optiputer.net
+                      - node-1-4.sdsc.optiputer.net
       containers:
         - name: expansion-feats
           image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
@@ -163,6 +166,7 @@ spec:
               exec > >(tee -a "$LOG") 2>&1
               trap 'echo "EXIT code=$? at line $LINENO"' EXIT
               echo "node: $NODE_NAME"
+              nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader || true
               X=vans_qa/full_scale/extract_ego4d_expansion_feats.py
               "$PY" $X --workers 8 --shard 1,2,3/10
               echo "SCRIPT_DONE"
@@ -268,6 +272,7 @@ spec:
                       - ry-gpu-15.sdsc.optiputer.net
                       - ucm-fiona01.ucmerced.edu
                       - node-2-2.sdsc.optiputer.net
+                      - node-1-4.sdsc.optiputer.net
       containers:
         - name: expansion-feats
           image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
@@ -283,6 +288,7 @@ spec:
               exec > >(tee -a "$LOG") 2>&1
               trap 'echo "EXIT code=$? at line $LINENO"' EXIT
               echo "node: $NODE_NAME"
+              nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader || true
               X=vans_qa/full_scale/extract_ego4d_expansion_feats.py
               "$PY" $X --workers 6 --shard 4,5,6/10
               echo "SCRIPT_DONE"
@@ -388,6 +394,7 @@ spec:
                       - ry-gpu-15.sdsc.optiputer.net
                       - ucm-fiona01.ucmerced.edu
                       - node-2-2.sdsc.optiputer.net
+                      - node-1-4.sdsc.optiputer.net
       containers:
         - name: expansion-feats
           image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
@@ -403,6 +410,7 @@ spec:
               exec > >(tee -a "$LOG") 2>&1
               trap 'echo "EXIT code=$? at line $LINENO"' EXIT
               echo "node: $NODE_NAME"
+              nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader || true
               X=vans_qa/full_scale/extract_ego4d_expansion_feats.py
               "$PY" $X --workers 6 --shard 7,8,9/10
               echo "SCRIPT_DONE"
