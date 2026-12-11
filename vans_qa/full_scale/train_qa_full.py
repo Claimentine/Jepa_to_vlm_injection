@@ -539,6 +539,7 @@ def evaluate_logprob(model, processor, hook, injector, items, injection_site, n_
                       prefetch_depth=4, precompute_cache_dir=None, symmetric=False):
     if symmetric:
         precompute_cache_dir = None  # cached inputs hold one A/B order only
+    was_model_training, was_injector_training = model.training, injector.training
     model.eval()
     # Without this, JepaPoolerTemporal's internal attention dropout (p=0.1)
     # stays active during periodic in-training validation, adding noise to
@@ -603,7 +604,6 @@ def evaluate_logprob(model, processor, hook, injector, items, injection_site, n_
                         candidate_logprob(model, model_inputs, processor.tokenizer, "B"),
                     ])
                     is_correct = ("A" if scores[0] > scores[1] else "B") == correct_letter
-                hook.clear()
                 tally.add(item, is_correct)
             except Exception as e:
                 # matches the training loop's per-item try/except: a small fraction of
@@ -617,11 +617,15 @@ def evaluate_logprob(model, processor, hook, injector, items, injection_site, n_
                 if exc_name not in seen_exc_types:
                     seen_exc_types.add(exc_name)
                     traceback.print_exc()
+            finally:
+                # a failed item must not leave its condition injected into later calls
+                hook.clear()
     if tally.n_total == 0 and items:
         print(f"[WARN] eval: 0/{len(items)} items succeeded -- val_acc is meaningless, "
               f"not a real 0.0 score", flush=True)
-    model.train()
-    injector.train()
+    # back to the caller's modes (the joint trainer keeps the frozen VLM in eval)
+    model.train(was_model_training)
+    injector.train(was_injector_training)
     return tally
 
 

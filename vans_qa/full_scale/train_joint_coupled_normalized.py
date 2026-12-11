@@ -499,18 +499,11 @@ def main():
         qwen_guidance_args = SimpleNamespace(qwen_res=args.qwen_res, layers=args.qwen_guidance_layers)
         # Registers ADDITIONAL forward hooks on this SAME model (not a
         # second, separate Qwen3-VL instance) to capture the hidden states
-        # the reverse direction's own guidance-extraction call needs. These
-        # hooks fire on EVERY forward call through `model` regardless of
-        # caller, including the forward direction's own QA-scoring call
-        # earlier in the same step -- harmless because
-        # infer_qwen_teacher_forced_live() always clears every entry in
-        # this dict BEFORE its own model() call (see common/
-        # live_vlm_guidance.py), so whatever the forward call appended is
-        # wiped before the reverse call's single append, and the "exactly
-        # one call per layer" check downstream sees only the reverse call's
-        # own entry. This only holds because the forward block always runs
-        # BEFORE the reverse block within a step (current code order) --
-        # if that order ever changes, this stops being safe.
+        # the reverse direction's own guidance-extraction call needs. They
+        # fire on every forward call through `model`, but record only while
+        # infer_qwen_teacher_forced_live() has armed them around its own call
+        # (common/live_vlm_guidance.py), so the forward direction's QA scoring
+        # -- in training and in validation -- never fills these buffers.
         from common.live_vlm_guidance import register_decoder_hooks_on_model
         qwen_guidance_saved, _layers_path = register_decoder_hooks_on_model(model, args.qwen_guidance_layers)
 
@@ -817,6 +810,9 @@ def main():
                     log_entry["fwd_loss_ema"] = fwd_ema
                     fwd_ok = True
                 except Exception as e:
+                    # else a scoring failure leaves the JEPA condition injected into
+                    # this step's reverse guidance pass through the same VLM
+                    hook.clear()
                     n_fwd_skipped += 1
                     exc_name = type(e).__name__
                     print(f"[WARN] fwd skip {fwd_item.get('pid')}: {exc_name}: {e}", flush=True)

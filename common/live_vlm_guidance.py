@@ -235,7 +235,13 @@ def infer_qwen_teacher_forced_live(args, model, processor, saved, device, past_f
     call_inputs["attention_mask"] = full_mask
     call_inputs = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in call_inputs.items()}
 
-    model(**call_inputs)  # NOT wrapped in no_grad/inference_mode -- see docstring
+    for values in saved.values():
+        values.clear()
+    saved.armed = True
+    try:
+        model(**call_inputs)  # NOT wrapped in no_grad/inference_mode -- see docstring
+    finally:
+        saved.armed = False
 
     layer_states = []
     for layer_idx in args.layers:
@@ -247,6 +253,16 @@ def infer_qwen_teacher_forced_live(args, model, processor, saved, device, past_f
     vlm_old = all_states[:, :prefix_len, :]
     vlm_new = all_states[:, prefix_len:, :]
     return vlm_old, vlm_new
+
+
+class _CaptureBuffers(dict):
+    """layer name -> captured hidden states. The hooks record only while
+    `armed` is set (by infer_qwen_teacher_forced_live around its own model
+    call): the joint trainer runs every forward-QA pass through the same
+    hooked model, and periodic forward validation (2 calls x 500 items x 8
+    layers of [1, seq, 2048]) otherwise piled up on the GPU until the next
+    guidance call cleared it."""
+    armed = False
 
 
 def register_decoder_hooks_live(decoder_layers, layers):
@@ -265,10 +281,12 @@ def register_decoder_hooks_live(decoder_layers, layers):
     reached the VLM's LoRA weights from the reverse direction at all (only
     the predictor's own LoRA/context_adapter trained) -- a real, previously
     unnoticed correctness bug, not just a missed optimization."""
-    saved = {f"dec_{i}": [] for i in layers}
+    saved = _CaptureBuffers({f"dec_{i}": [] for i in layers})
 
     def make_hook(name):
         def hook(_module, _inp, out):
+            if not saved.armed:
+                return
             hidden = out
             if isinstance(hidden, (tuple, list)):
                 hidden = hidden[0]

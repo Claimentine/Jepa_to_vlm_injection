@@ -445,16 +445,10 @@ class DecoderLayerInjectionHook:
         closures call self.injector.apply(...), which bakes in a specific
         injector's own trained weights), so without this the old hook's
         handles would stay registered forever and stack on top of the new
-        one. Idempotent-ish: calling twice just no-ops the second time
-        (handle.remove() is itself idempotent)."""
+        one. Calling it twice is a no-op."""
         for h in self._handles:
             h.remove()
         self._handles = []
-
-    def remove(self):
-        for handle in self._handles:
-            handle.remove()
-        self._handles.clear()
 
 
 def prepend_placeholder_tokens(input_ids, attention_mask, n_tokens, placeholder_id):
