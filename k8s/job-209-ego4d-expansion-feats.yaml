@@ -5,6 +5,9 @@
 # job-208 to pick up the rest, then run with --write_split_only once.
 # c/d moved to A100: on k8s-chase-ci-04 every pair failed with "no kernel image is
 # available" (GPU arch unsupported by the env's torch build) while the job reported success.
+# Then, on A100 nodes with driver 620.70.10, the vlm2 and ddp conda envs failed CUDA init
+# ("cudaGetDeviceCount ... Error 919") on three nodes; c/d now use the youcook and base envs,
+# which ran on A100 the same day (job-210, job-211).
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -350,7 +353,7 @@ spec:
           emptyDir: {}
         - name: conda-storage
           persistentVolumeClaim:
-            claimName: ruixin-conda-vol-vlm2
+            claimName: ruixin-conda-vol-youcook
         - name: data-storage
           persistentVolumeClaim:
             claimName: jepa-vlm-injection-data-vol
@@ -472,7 +475,7 @@ spec:
           emptyDir: {}
         - name: conda-storage
           persistentVolumeClaim:
-            claimName: ruixin-conda-vol-ddp
+            claimName: ruixin-conda-vol
         - name: data-storage
           persistentVolumeClaim:
             claimName: jepa-vlm-injection-data-vol
