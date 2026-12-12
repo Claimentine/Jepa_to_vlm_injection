@@ -7,6 +7,8 @@
 # already; rebuild it with build_reverse_merged_split.py before this when more features land).
 # Two pods so each has its own 32 GiB (4 ranks in one pod overflowed it, job-212).
 # Validation every 250 steps (500 items, rank 0); replica fingerprint every 50 steps.
+# /dev/shm is a 2Gi in-memory volume: the default 64M made NCCL's intra-pod shared-memory
+# transport fail ("failed to extend /dev/shm/nccl-* ... No space left on device").
 apiVersion: v1
 kind: Service
 metadata:
@@ -139,6 +141,8 @@ spec:
               mountPath: /home/jovyan
             - name: data-storage
               mountPath: /data
+            - name: dshm
+              mountPath: /dev/shm
       initContainers:
         - name: init-clone-repo
           image: alpine/git
@@ -156,6 +160,10 @@ spec:
       volumes:
         - name: git-repo-code
           emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
         - name: conda-storage
           persistentVolumeClaim:
             claimName: ruixin-conda-vol-ddp
@@ -286,6 +294,8 @@ spec:
               mountPath: /home/jovyan
             - name: data-storage
               mountPath: /data
+            - name: dshm
+              mountPath: /dev/shm
       initContainers:
         - name: init-clone-repo
           image: alpine/git
@@ -303,6 +313,10 @@ spec:
       volumes:
         - name: git-repo-code
           emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
         - name: conda-storage
           persistentVolumeClaim:
             claimName: ruixin-conda-vol-vlm
