@@ -6,11 +6,11 @@
 # Trained FROM SCRATCH, stage 1 included (VLM frozen to step 1000, LoRA lr 0), because job-200's
 # step_1000 -- B2's starting point -- trained its predictor on the leaky reverse split.
 # Differences from B2 besides data/DDP: 4 GPUs x grad_accum 2 = 8 pairs per optimizer step
-# (B2: 2), same 3000-step schedule, so ~4x the samples; VLM LoRA dropout 0.05 (B2: none --
-# LoRA dropout never took effect before the set_lora_dropout fix).
+# (B2: 2), same 3000-step schedule, so ~4x the samples. No LoRA dropout, as in B2 (user's call).
 # Validation every 250 steps (500 items) to pick the best checkpoint; replicas checked every 50.
 # Needs a node with 4 free A100s; per-pod limits are 16 CPU / 32Gi (4 CPU per rank, as in A).
-# HOLD: do not submit until the A100 CUDA-init failure (driver 620.70.10, Error 919) is fixed.
+# Submitted while A100 nodes node-1-3/1-4/2-2 fail CUDA init (driver 620.70.10, Error 919):
+# those three are excluded, so it waits for a working 4-A100 node.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -37,6 +37,9 @@ spec:
                     operator: NotIn
                     values:
                       - node-2-3.sdsc.optiputer.net
+                      - node-1-3.sdsc.optiputer.net
+                      - node-1-4.sdsc.optiputer.net
+                      - node-2-2.sdsc.optiputer.net
       containers:
         - name: v4-ddp4-b2
           image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
@@ -70,7 +73,7 @@ spec:
                 --symmetric_options \
                 --grad_clip_norm 1.0 \
                 --grad_accum_steps 2 \
-                --lora_vlm --lora_vlm_r 32 --lora_vlm_alpha 64 --lora_vlm_dropout 0.05 \
+                --lora_vlm --lora_vlm_r 32 --lora_vlm_alpha 64 \
                 --lr 1e-5 --vlm_lr 2.5e-5 \
                 --lr_schedule two_stage --stage2_start_step 1000 --vlm_warmup_steps 200 --vlm_lr_decay cosine \
                 --epochs 6 \
