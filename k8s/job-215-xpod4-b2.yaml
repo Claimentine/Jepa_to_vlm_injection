@@ -1,0 +1,318 @@
+# Step 215: B2's recipe on 4 A100s as 2 pods x 2 GPUs (cross-pod torchrun DDP, the setup
+# job-214 verified: weights identical across pods on two different nodes). Same run as
+# job-213 (which it replaces) but 4 GPUs: LoRA r32/a64, LoRA lr 2.5e-5, 200-step warmup then
+# cosine to 0, no LoRA dropout; from scratch, stage 1 (VLM frozen) to step 1000; 3000 steps;
+# 4 GPUs x grad_accum 2 = 8 pairs per optimizer step.
+# Data: forward qa_split_temporal_v4.json, reverse qa_split_reverse_merged_v4.json (built
+# already; rebuild it with build_reverse_merged_split.py before this when more features land).
+# Two pods so each has its own 32 GiB (4 ranks in one pod overflowed it, job-212).
+# Validation every 250 steps (500 items, rank 0); replica fingerprint every 50 steps.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ruixin-xpod4-b2
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    ddp-group: ruixin-xpod4-b2
+    ddp-role: rank0
+  ports:
+    - name: c10d
+      port: 29500
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ruixin-xpod4-b2-rank0
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        ddp-group: ruixin-xpod4-b2
+        ddp-role: rank0
+    spec:
+      hostname: rank0
+      subdomain: ruixin-xpod4-b2
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: topology.kubernetes.io/region
+                    operator: In
+                    values:
+                      - us-west
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values:
+                      - NVIDIA-A100-SXM4-80GB
+                      - NVIDIA-A100-80GB-PCIe
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values:
+                      - node-2-3.sdsc.optiputer.net
+      containers:
+        - name: xpod
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command:
+            - "bash"
+          args:
+            - "-c"
+            - |
+              set -euo pipefail
+              PY=/home/jovyan/conda-envs/qwen3vl/bin/python
+              REPO=/code/Jepa_to_vlm_injection
+              RUNS=/data/raw_data/v4_xpod4_b2_runs
+              cd "$REPO"
+              mkdir -p "$VANS_WORK_ROOT"
+              ln -sfn /data/hf_data/vans_injection_backup "$VANS_WORK_ROOT/clips"
+              ln -sfn /data/hf_data/vans_injection_backup "$VANS_WORK_ROOT/vjepa_cache_full"
+              echo "node: $NODE_NAME"
+              nvidia-smi --query-gpu=index,name,memory.total --format=csv
+              mkdir -p "$RUNS"
+              until getent hosts rank0.ruixin-xpod4-b2 >/dev/null; do echo waiting for rank0; sleep 10; done
+              export NCCL_SOCKET_IFNAME=eth0 NCCL_IB_DISABLE=1 NCCL_DEBUG=WARN
+              "$PY" -m torch.distributed.run --nnodes=2 --nproc_per_node=2 --node_rank=0 \
+                --master_addr=rank0.ruixin-xpod4-b2 --master_port=29500 \
+                vans_qa/full_scale/train_joint_coupled_normalized.py \
+                --qa_split /data/raw_data/qa_split_temporal_v4.json \
+                --cache_dir /data/vans_work/rev_cache_merged_v4 \
+                --rev_qa_split /data/raw_data/qa_split_reverse_merged_v4.json \
+                --disable_norm \
+                --cycle_loss_weight 0 \
+                --bridge_hidden_dim 2048 \
+                --live_vlm \
+                --symmetric_options \
+                --grad_clip_norm 1.0 \
+                --grad_accum_steps 2 \
+                --lora_vlm --lora_vlm_r 32 --lora_vlm_alpha 64 \
+                --lr 1e-5 --vlm_lr 2.5e-5 \
+                --lr_schedule two_stage --stage2_start_step 1000 --vlm_warmup_steps 200 --vlm_lr_decay cosine \
+                --epochs 6 \
+                --max_steps 3000 \
+                --val_every_steps 250 \
+                --save_every_steps 250 \
+                --max_val_items 500 \
+                --max_test_items 500 \
+                --ddp_check_every 50 \
+                --out_dir "$RUNS" 2>&1 \
+                | tee -a "$RUNS/full_run.log"
+              echo "SCRIPT_DONE"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: VANS_ROOT
+              value: /data
+            - name: VANS_WORK_ROOT
+              value: /data/vans_work
+            - name: THINKJEPA_ROOT
+              value: /home/jovyan/ThinkJEPA
+            - name: HF_HOME
+              value: /data/hf_cache
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: FORCE_QWENVL_VIDEO_READER
+              value: decord
+          resources:
+            requests:
+              cpu: "8"
+              memory: "28Gi"
+              ephemeral-storage: "4Gi"
+              nvidia.com/a100: "2"
+            limits:
+              cpu: "9.6"
+              memory: "32Gi"
+              ephemeral-storage: "6Gi"
+              nvidia.com/a100: "2"
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /code
+            - name: conda-storage
+              mountPath: /home/jovyan
+            - name: data-storage
+              mountPath: /data
+      initContainers:
+        - name: init-clone-repo
+          image: alpine/git
+          resources:
+            requests: {cpu: "1", memory: "2Gi", ephemeral-storage: "1Gi"}
+            limits: {cpu: "1", memory: "2Gi", ephemeral-storage: "1200Mi"}
+          args:
+            - clone
+            - --single-branch
+            - https://github.com/Claimentine/Jepa_to_vlm_injection.git
+            - /opt/repo/Jepa_to_vlm_injection
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /opt/repo
+      volumes:
+        - name: git-repo-code
+          emptyDir: {}
+        - name: conda-storage
+          persistentVolumeClaim:
+            claimName: ruixin-conda-vol-ddp
+        - name: data-storage
+          persistentVolumeClaim:
+            claimName: jepa-vlm-injection-data-vol
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      restartPolicy: Never
+
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ruixin-xpod4-b2-rank1
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        ddp-group: ruixin-xpod4-b2
+        ddp-role: rank1
+    spec:
+      hostname: rank1
+      subdomain: ruixin-xpod4-b2
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: topology.kubernetes.io/region
+                    operator: In
+                    values:
+                      - us-west
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values:
+                      - NVIDIA-A100-SXM4-80GB
+                      - NVIDIA-A100-80GB-PCIe
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values:
+                      - node-2-3.sdsc.optiputer.net
+      containers:
+        - name: xpod
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command:
+            - "bash"
+          args:
+            - "-c"
+            - |
+              set -euo pipefail
+              PY=/home/jovyan/conda-envs/qwen3vl/bin/python
+              REPO=/code/Jepa_to_vlm_injection
+              RUNS=/data/raw_data/v4_xpod4_b2_runs
+              cd "$REPO"
+              mkdir -p "$VANS_WORK_ROOT"
+              ln -sfn /data/hf_data/vans_injection_backup "$VANS_WORK_ROOT/clips"
+              ln -sfn /data/hf_data/vans_injection_backup "$VANS_WORK_ROOT/vjepa_cache_full"
+              echo "node: $NODE_NAME"
+              nvidia-smi --query-gpu=index,name,memory.total --format=csv
+              mkdir -p "$RUNS"
+              until getent hosts rank0.ruixin-xpod4-b2 >/dev/null; do echo waiting for rank0; sleep 10; done
+              export NCCL_SOCKET_IFNAME=eth0 NCCL_IB_DISABLE=1 NCCL_DEBUG=WARN
+              "$PY" -m torch.distributed.run --nnodes=2 --nproc_per_node=2 --node_rank=1 \
+                --master_addr=rank0.ruixin-xpod4-b2 --master_port=29500 \
+                vans_qa/full_scale/train_joint_coupled_normalized.py \
+                --qa_split /data/raw_data/qa_split_temporal_v4.json \
+                --cache_dir /data/vans_work/rev_cache_merged_v4 \
+                --rev_qa_split /data/raw_data/qa_split_reverse_merged_v4.json \
+                --disable_norm \
+                --cycle_loss_weight 0 \
+                --bridge_hidden_dim 2048 \
+                --live_vlm \
+                --symmetric_options \
+                --grad_clip_norm 1.0 \
+                --grad_accum_steps 2 \
+                --lora_vlm --lora_vlm_r 32 --lora_vlm_alpha 64 \
+                --lr 1e-5 --vlm_lr 2.5e-5 \
+                --lr_schedule two_stage --stage2_start_step 1000 --vlm_warmup_steps 200 --vlm_lr_decay cosine \
+                --epochs 6 \
+                --max_steps 3000 \
+                --val_every_steps 250 \
+                --save_every_steps 250 \
+                --max_val_items 500 \
+                --max_test_items 500 \
+                --ddp_check_every 50 \
+                --out_dir "$RUNS" 2>&1 \
+                | tee -a "$RUNS/rank1.log"
+              echo "SCRIPT_DONE"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: VANS_ROOT
+              value: /data
+            - name: VANS_WORK_ROOT
+              value: /data/vans_work
+            - name: THINKJEPA_ROOT
+              value: /home/jovyan/ThinkJEPA
+            - name: HF_HOME
+              value: /data/hf_cache
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: FORCE_QWENVL_VIDEO_READER
+              value: decord
+          resources:
+            requests:
+              cpu: "8"
+              memory: "28Gi"
+              ephemeral-storage: "4Gi"
+              nvidia.com/a100: "2"
+            limits:
+              cpu: "9.6"
+              memory: "32Gi"
+              ephemeral-storage: "6Gi"
+              nvidia.com/a100: "2"
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /code
+            - name: conda-storage
+              mountPath: /home/jovyan
+            - name: data-storage
+              mountPath: /data
+      initContainers:
+        - name: init-clone-repo
+          image: alpine/git
+          resources:
+            requests: {cpu: "1", memory: "2Gi", ephemeral-storage: "1Gi"}
+            limits: {cpu: "1", memory: "2Gi", ephemeral-storage: "1200Mi"}
+          args:
+            - clone
+            - --single-branch
+            - https://github.com/Claimentine/Jepa_to_vlm_injection.git
+            - /opt/repo/Jepa_to_vlm_injection
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /opt/repo
+      volumes:
+        - name: git-repo-code
+          emptyDir: {}
+        - name: conda-storage
+          persistentVolumeClaim:
+            claimName: ruixin-conda-vol-vlm
+        - name: data-storage
+          persistentVolumeClaim:
+            claimName: jepa-vlm-injection-data-vol
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      restartPolicy: Never
+
+# Apply with:
+#   kubectl apply -f job-215-xpod4-b2.yaml -n williamli-scvl
