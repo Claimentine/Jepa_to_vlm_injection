@@ -676,6 +676,11 @@ def main():
     seen_exc_types = set()
     recent_fwd_ok = collections.deque(maxlen=200)
     recent_rev_ok = collections.deque(maxlen=200)
+    # Consecutive failures per direction on this rank: catches a direction that never
+    # trains at all well before the 200-item window fills (job-212: the forward decode
+    # failed for 47 steps on all 4 ranks before the window guard could fire).
+    fail_streak = {"fwd": 0, "rev": 0}
+    MAX_FAIL_STREAK = 30
     best_fwd_val_acc = -1.0
     best_rev_val_mse = float("inf")
 
@@ -841,6 +846,10 @@ def main():
                         seen_exc_types.add(exc_name)
                         traceback.print_exc()
                 recent_fwd_ok.append(fwd_ok)
+                fail_streak["fwd"] = 0 if fwd_ok else fail_streak["fwd"] + 1
+                if args.max_fwd_skip_frac < 1 and fail_streak["fwd"] >= MAX_FAIL_STREAK:
+                    raise RuntimeError(f"{fail_streak['fwd']} forward items in a row failed on rank {rank} -- "
+                                       "the forward direction isn't training; aborting")
                 if (args.max_fwd_skip_frac < 1 and len(recent_fwd_ok) == recent_fwd_ok.maxlen
                         and recent_fwd_ok.count(False) > args.max_fwd_skip_frac * recent_fwd_ok.maxlen):
                     raise RuntimeError(
@@ -870,6 +879,10 @@ def main():
                 # Same guard for the reverse direction: job-206/207 skipped every
                 # reverse item for 1,500 steps without stopping.
                 recent_rev_ok.append(rev_ok)
+                fail_streak["rev"] = 0 if rev_ok else fail_streak["rev"] + 1
+                if args.max_rev_skip_frac < 1 and fail_streak["rev"] >= MAX_FAIL_STREAK:
+                    raise RuntimeError(f"{fail_streak['rev']} reverse items in a row failed on rank {rank} -- "
+                                       "the reverse direction isn't training; aborting")
                 if (args.max_rev_skip_frac < 1 and len(recent_rev_ok) == recent_rev_ok.maxlen
                         and recent_rev_ok.count(False) > args.max_rev_skip_frac * recent_rev_ok.maxlen):
                     raise RuntimeError(
