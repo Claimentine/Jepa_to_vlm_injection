@@ -9,13 +9,15 @@
 # Validation every 250 steps (500 items, rank 0); replica fingerprint every 50 steps.
 # /dev/shm is a 2Gi in-memory volume: the default 64M made NCCL's intra-pod shared-memory
 # transport fail ("failed to extend /dev/shm/nccl-* ... No space left on device").
+# The Service lists only RUNNING rank-0 pods (no publishNotReadyAddresses): with it, a failed
+# earlier attempt's rank-0 pod stayed in DNS and rank 1 timed out on the dead address (job-215
+# try 2). Recreate the Service with every resubmit: kubectl delete svc ruixin-xpod4-b2 first.
 apiVersion: v1
 kind: Service
 metadata:
   name: ruixin-xpod4-b2
 spec:
   clusterIP: None
-  publishNotReadyAddresses: true
   selector:
     ddp-group: ruixin-xpod4-b2
     ddp-role: rank0

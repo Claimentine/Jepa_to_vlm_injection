@@ -6,13 +6,15 @@
 # Each pod needs its own conda PVC (RWO). Recipe = B2 from job-200's step_1000 (stage 2 at
 # once), 60 steps, 40-item val/test, replica fingerprint every 10 steps -- checks that the two
 # pods train ONE model. Data: clean v4-aligned split (as job-213), split not rebuilt here.
+# The Service lists only RUNNING rank-0 pods (no publishNotReadyAddresses): with it, a failed
+# earlier attempt's rank-0 pod stayed in DNS and rank 1 timed out on the dead address (job-215
+# try 2). Recreate the Service with every resubmit: kubectl delete svc ruixin-xpod-smoke first.
 apiVersion: v1
 kind: Service
 metadata:
   name: ruixin-xpod-smoke
 spec:
   clusterIP: None
-  publishNotReadyAddresses: true
   selector:
     ddp-group: ruixin-xpod-smoke
     ddp-role: rank0
