@@ -1,3 +1,6 @@
+# RESULT: stopped at step 60, forward never trained -- all 491 forward decodes failed mapping one
+# av library. First blamed on the 32Gi pod cap; more likely the node (node-2-4, since tainted
+# nautilus.io/hardware): the file is intact and loads elsewhere. 4 ranks per pod stays unproven.
 # Step 212: B2's recipe (job-210, current best: LoRA r32/a64, LoRA lr 2.5e-5, 200-step warmup
 # then cosine to 0) on 4 A100s with torchrun DDP, on the CLEAN data:
 #   forward  qa_split_temporal_v4.json (video-disjoint)
