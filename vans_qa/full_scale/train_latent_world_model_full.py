@@ -51,11 +51,13 @@ Data: extract_vlm_guidance_paired.py -> vlm_guidance_cache_paired/{pid}.npz
       (vjepa_input_feats, vjepa_target_feats, vlm_old, vlm_new, pid, ...)
 """
 import argparse
+import collections
 import glob
 import json
 import os
 import random
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -145,7 +147,7 @@ def load_pair(cache_dir, pid, device):
 EGO4D_REVERSE_GUIDED_ROOT = os.environ.get("EGO4D_REVERSE_GUIDED_ROOT", "/data/vans_work_ego4d_reverse_guided")
 
 
-def load_pair_live(cache_dir, pid, device, qwen_model, qwen_processor, qwen_saved, qwen_args):
+def load_pair_live(cache_dir, pid, device, qwen_model, qwen_processor, qwen_saved, qwen_args, prepared=None):
     """--live_vlm variant of load_pair: vjepa_input_feats/vjepa_target_feats
     still come from the cache (V-JEPA2's encoder is frozen and deterministic
     given the input frames, so caching it is still exactly correct -- the
@@ -188,15 +190,35 @@ def load_pair_live(cache_dir, pid, device, qwen_model, qwen_processor, qwen_save
     per-item fallback's job) -- the item still trains the predictor/bridge
     normally on real data instead of being skipped outright; it just
     contributes no VLM-LoRA gradient via the reverse path for that pid,
-    same as this project's pre---live_vlm behavior."""
-    from cache_train.rebuild_causal_cache import NUM_PAST_FRAMES
-    from common.live_vlm_guidance import (
-        decode_clip_with_timeout, decode_frames_at_timestamps, infer_qwen_teacher_forced_live,
+    same as this project's pre---live_vlm behavior.
+
+    prepared: prepare_pair_live(cache_dir, pid)'s result, if it was already
+    computed ahead of time."""
+    from common.live_vlm_guidance import infer_qwen_teacher_forced_live
+
+    p = prepare_pair_live(cache_dir, pid) if prepared is None else prepared
+    in_feats = torch.from_numpy(p["in_feats"]).unsqueeze(0).to(device)
+    out_feats = torch.from_numpy(p["out_feats"]).unsqueeze(0).to(device)
+    if "vlm_old" in p:
+        extras = {"vlm_old": torch.from_numpy(p["vlm_old"]).to(device),
+                  "vlm_new": torch.from_numpy(p["vlm_new"]).to(device)}
+        return in_feats, out_feats, extras
+    vlm_old, vlm_new = infer_qwen_teacher_forced_live(
+        qwen_args, qwen_model, qwen_processor, qwen_saved, device,
+        p["past_frames"], p["past_times"], p["in_fps"], p["question"], p["correct_caption"],
     )
+    return in_feats, out_feats, {"vlm_old": vlm_old.float(), "vlm_new": vlm_new.float()}
+
+
+def prepare_pair_live(cache_dir, pid):
+    """The disk and video-decode half of load_pair_live (see there): no GPU and
+    no VLM, so it can run in a background thread ahead of time."""
+    from cache_train.rebuild_causal_cache import NUM_PAST_FRAMES
+    from common.live_vlm_guidance import decode_clip_with_timeout, decode_frames_at_timestamps
 
     d = np.load(os.path.join(cache_dir, f"{pid}.npz"))
-    in_feats = torch.from_numpy(d["vjepa_input_feats"].astype(np.float32)).unsqueeze(0).to(device)
-    out_feats = torch.from_numpy(d["vjepa_target_feats"].astype(np.float32)).unsqueeze(0).to(device)
+    feats = {"in_feats": d["vjepa_input_feats"].astype(np.float32),
+             "out_feats": d["vjepa_target_feats"].astype(np.float32)}
 
     question = str(d["question"])
     correct_caption = str(d["correct_caption"])
@@ -231,11 +253,7 @@ def load_pair_live(cache_dir, pid, device, qwen_model, qwen_processor, qwen_save
         # Raw source video not on disk (expected for most Ego4D items, see
         # docstring) -- fall back to this pid's own frozen vlm_old/vlm_new,
         # same arrays load_pair (the non-live path) returns.
-        extras = {
-            "vlm_old": torch.from_numpy(d["vlm_old"].astype(np.float32)).to(device),
-            "vlm_new": torch.from_numpy(d["vlm_new"].astype(np.float32)).to(device),
-        }
-        return in_feats, out_feats, extras
+        return {**feats, "vlm_old": d["vlm_old"].astype(np.float32), "vlm_new": d["vlm_new"].astype(np.float32)}
 
     if "in_clip_relpath" in d.files:
         past_frames, past_times, in_fps = decode_clip_with_timeout(video_path, NUM_PAST_FRAMES)
@@ -257,12 +275,8 @@ def load_pair_live(cache_dir, pid, device, qwen_model, qwen_processor, qwen_save
             past_times = past_times_target
         span = max(1e-6, float(past_times[-1] - past_times[0]))
         in_fps = max(1.0, (len(past_times) - 1) / span)  # same fallback extract_ego4d_reverse_guided.py itself uses
-    vlm_old, vlm_new = infer_qwen_teacher_forced_live(
-        qwen_args, qwen_model, qwen_processor, qwen_saved, device,
-        past_frames, past_times, in_fps, question, correct_caption,
-    )
-    extras = {"vlm_old": vlm_old.float(), "vlm_new": vlm_new.float()}
-    return in_feats, out_feats, extras
+    return {**feats, "past_frames": past_frames, "past_times": past_times, "in_fps": in_fps,
+            "question": question, "correct_caption": correct_caption}
 
 
 def build_predictor(device, guidance):
@@ -320,7 +334,22 @@ def forward_step(predictor, in_feats, out_feats, extras, guidance, device):
     return metrics
 
 
-def evaluate(predictor, get_pair, pids, guidance, device, max_items=None):
+def prefetched(fn, items, depth=2):
+    """Yields (item, future of fn(item)) in order, keeping `depth` items ahead
+    running in background threads."""
+    with ThreadPoolExecutor(depth) as ex:
+        ahead = collections.deque()
+        for item in items:
+            ahead.append((item, ex.submit(fn, item)))
+            if len(ahead) > depth:
+                yield ahead.popleft()
+        while ahead:
+            yield ahead.popleft()
+
+
+def evaluate(predictor, get_pair, pids, guidance, device, max_items=None, prepare=None):
+    # prepare (optional): pid -> data that can be loaded ahead in a background
+    # thread; get_pair is then called as get_pair(pid, prepared).
     # get_pair is normally a pid -> (in_feats, out_feats, extras) callable
     # (this script's own main() passes one, dispatching to load_pair or
     # load_pair_live depending on --live_vlm). A bare cache_dir string is
@@ -336,14 +365,18 @@ def evaluate(predictor, get_pair, pids, guidance, device, max_items=None):
     n = 0
     use_pids = pids[:max_items] if max_items else pids
     with torch.no_grad():
-        for pid in use_pids:
+        ahead = prefetched(prepare, use_pids) if prepare else ((pid, None) for pid in use_pids)
+        for pid, future in ahead:
             # Skip an item that fails, as training does: a slow decode times out
             # (killed job-195's step-2000 val) and is retried once; any other error
             # (job-206: Qwen's rope index hit a mask/token length mismatch) is not.
             m = None
             for attempt in range(2):
                 try:
-                    in_feats, out_feats, extras = get_pair(pid)
+                    if future is not None and attempt == 0:
+                        in_feats, out_feats, extras = get_pair(pid, future.result())
+                    else:
+                        in_feats, out_feats, extras = get_pair(pid)
                     m = forward_step(predictor, in_feats, out_feats, extras, guidance, device)
                     break
                 except TimeoutError as e:

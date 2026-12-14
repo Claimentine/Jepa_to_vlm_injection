@@ -6,7 +6,7 @@
 # Data: forward qa_split_temporal_v4.json, reverse qa_split_reverse_merged_v4.json (rebuilt
 # with build_reverse_merged_split.py after expansion shards c/d finished).
 # Pods that start early wait at most 30 min for the others, then fail, free their GPU and are
-# recreated (up to 3 times), but never once a training step has been logged (exit 42 = stop).
+# recreated (up to 3 times). Every start resumes from the newest step_*.pt in the run dir.
 # 1 CPU / 16Gi per pod: 4 CPUs / 28Gi kept them pending for hours, one process uses ~7Gi, and
 # job-217 ran no faster with 2 CPUs than with 1. Runs in parallel with job-217 (1 GPU).
 # Validation every 250 steps (500 items, rank 0); replica fingerprint every 50 steps.
@@ -31,10 +31,6 @@ metadata:
   name: ruixin-xpod3-b2-rank0
 spec:
   backoffLimit: 3
-  podFailurePolicy:
-    rules:
-      - action: FailJob
-        onExitCodes: {containerName: xpod, operator: In, values: [42]}
   template:
     metadata:
       labels:
@@ -81,7 +77,9 @@ spec:
               echo "node: $NODE_NAME"
               nvidia-smi --query-gpu=index,name,memory.total --format=csv
               mkdir -p "$RUNS"
-              if [ -s "$RUNS/train_log.jsonl" ]; then echo "training already started once in $RUNS; not restarting over it"; exit 42; fi
+              CKPT=$(ls -v "$RUNS"/step_*.pt 2>/dev/null | tail -1 || true)
+              RESUME=""; [ -z "$CKPT" ] || RESUME="--resume_from $CKPT --resume_data_position"
+              echo "resume: ${RESUME:-from scratch}"
               for i in $(seq 180); do getent hosts rank0.ruixin-xpod3-b2 && break; echo waiting for rank0; sleep 10; done; getent hosts rank0.ruixin-xpod3-b2 >/dev/null
               export NCCL_SOCKET_IFNAME=eth0 NCCL_IB_DISABLE=1 NCCL_DEBUG=WARN
               "$PY" -m torch.distributed.run --nnodes=3 --nproc_per_node=1 --node_rank=0 --rdzv_conf timeout=1800 \
@@ -100,6 +98,7 @@ spec:
                 --lora_vlm --lora_vlm_r 32 --lora_vlm_alpha 64 \
                 --lr 1e-5 --vlm_lr 2.5e-5 \
                 --lr_schedule two_stage --stage2_start_step 1000 --vlm_warmup_steps 200 --vlm_lr_decay cosine \
+                $RESUME \
                 --epochs 6 \
                 --max_steps 3000 \
                 --val_every_steps 250 \
@@ -190,10 +189,6 @@ metadata:
   name: ruixin-xpod3-b2-rank1
 spec:
   backoffLimit: 3
-  podFailurePolicy:
-    rules:
-      - action: FailJob
-        onExitCodes: {containerName: xpod, operator: In, values: [42]}
   template:
     metadata:
       labels:
@@ -240,7 +235,9 @@ spec:
               echo "node: $NODE_NAME"
               nvidia-smi --query-gpu=index,name,memory.total --format=csv
               mkdir -p "$RUNS"
-              if [ -s "$RUNS/train_log.jsonl" ]; then echo "training already started once in $RUNS; not restarting over it"; exit 42; fi
+              CKPT=$(ls -v "$RUNS"/step_*.pt 2>/dev/null | tail -1 || true)
+              RESUME=""; [ -z "$CKPT" ] || RESUME="--resume_from $CKPT --resume_data_position"
+              echo "resume: ${RESUME:-from scratch}"
               for i in $(seq 180); do getent hosts rank0.ruixin-xpod3-b2 && break; echo waiting for rank0; sleep 10; done; getent hosts rank0.ruixin-xpod3-b2 >/dev/null
               export NCCL_SOCKET_IFNAME=eth0 NCCL_IB_DISABLE=1 NCCL_DEBUG=WARN
               "$PY" -m torch.distributed.run --nnodes=3 --nproc_per_node=1 --node_rank=1 --rdzv_conf timeout=1800 \
@@ -259,6 +256,7 @@ spec:
                 --lora_vlm --lora_vlm_r 32 --lora_vlm_alpha 64 \
                 --lr 1e-5 --vlm_lr 2.5e-5 \
                 --lr_schedule two_stage --stage2_start_step 1000 --vlm_warmup_steps 200 --vlm_lr_decay cosine \
+                $RESUME \
                 --epochs 6 \
                 --max_steps 3000 \
                 --val_every_steps 250 \
@@ -349,10 +347,6 @@ metadata:
   name: ruixin-xpod3-b2-rank2
 spec:
   backoffLimit: 3
-  podFailurePolicy:
-    rules:
-      - action: FailJob
-        onExitCodes: {containerName: xpod, operator: In, values: [42]}
   template:
     metadata:
       labels:
@@ -399,7 +393,9 @@ spec:
               echo "node: $NODE_NAME"
               nvidia-smi --query-gpu=index,name,memory.total --format=csv
               mkdir -p "$RUNS"
-              if [ -s "$RUNS/train_log.jsonl" ]; then echo "training already started once in $RUNS; not restarting over it"; exit 42; fi
+              CKPT=$(ls -v "$RUNS"/step_*.pt 2>/dev/null | tail -1 || true)
+              RESUME=""; [ -z "$CKPT" ] || RESUME="--resume_from $CKPT --resume_data_position"
+              echo "resume: ${RESUME:-from scratch}"
               for i in $(seq 180); do getent hosts rank0.ruixin-xpod3-b2 && break; echo waiting for rank0; sleep 10; done; getent hosts rank0.ruixin-xpod3-b2 >/dev/null
               export NCCL_SOCKET_IFNAME=eth0 NCCL_IB_DISABLE=1 NCCL_DEBUG=WARN
               "$PY" -m torch.distributed.run --nnodes=3 --nproc_per_node=1 --node_rank=2 --rdzv_conf timeout=1800 \
@@ -418,6 +414,7 @@ spec:
                 --lora_vlm --lora_vlm_r 32 --lora_vlm_alpha 64 \
                 --lr 1e-5 --vlm_lr 2.5e-5 \
                 --lr_schedule two_stage --stage2_start_step 1000 --vlm_warmup_steps 200 --vlm_lr_decay cosine \
+                $RESUME \
                 --epochs 6 \
                 --max_steps 3000 \
                 --val_every_steps 250 \

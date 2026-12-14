@@ -34,98 +34,71 @@ THINKJEPA_ROOT = os.environ.get("THINKJEPA_ROOT", "/home/jovyan/ThinkJEPA")
 if THINKJEPA_ROOT not in sys.path:
     sys.path.insert(0, THINKJEPA_ROOT)
 
-import multiprocessing as mp  # noqa: E402
-_MP_CTX = mp.get_context("spawn")
+from common.decode_pool import get_pool  # noqa: E402
 
 DECODE_TIMEOUT_S = 60  # matches extract_vlm_guidance_paired.py's own constant
 
 
-def _decode_clip_worker(conn, video_path_str, num_frames):
-    try:
-        from decord import VideoReader, cpu
-        from cache_train.rebuild_causal_cache import uniform_indices
+def _decode_clip(video_path_str, num_frames):
+    from decord import VideoReader, cpu
+    from cache_train.rebuild_causal_cache import uniform_indices
 
-        reader = VideoReader(video_path_str, ctx=cpu(0), num_threads=1)
-        total = int(len(reader))
-        if total < 1:
-            raise ValueError(f"no frames in {video_path_str}")
-        fps = float(reader.get_avg_fps())
-        indices = uniform_indices(0, total, num_frames)
-        frames = np.asarray(reader.get_batch(indices).asnumpy())
-        frames = np.ascontiguousarray(frames[..., :3].astype(np.uint8, copy=False))
-        try:
-            timestamps = np.asarray(reader.get_frame_timestamp(indices), dtype=np.float64)
-            centers = (timestamps[:, 0] + timestamps[:, 1]) * 0.5
-        except Exception:
-            fps_safe = fps if fps > 0 else 30.0
-            centers = indices.astype(np.float64) / fps_safe
-        conn.send(("ok", (frames, centers, fps)))
-    except Exception as e:
-        conn.send(("err", e))
-    finally:
-        conn.close()
+    reader = VideoReader(video_path_str, ctx=cpu(0), num_threads=1)
+    total = int(len(reader))
+    if total < 1:
+        raise ValueError(f"no frames in {video_path_str}")
+    fps = float(reader.get_avg_fps())
+    indices = uniform_indices(0, total, num_frames)
+    frames = np.asarray(reader.get_batch(indices).asnumpy())
+    frames = np.ascontiguousarray(frames[..., :3].astype(np.uint8, copy=False))
+    try:
+        timestamps = np.asarray(reader.get_frame_timestamp(indices), dtype=np.float64)
+        centers = (timestamps[:, 0] + timestamps[:, 1]) * 0.5
+    except Exception:
+        fps_safe = fps if fps > 0 else 30.0
+        centers = indices.astype(np.float64) / fps_safe
+    return (frames, centers, fps)
 
 
 def decode_clip_with_timeout(video_path, num_frames):
     """Returns (frames uint8 [num_frames,H,W,3], frame_center_times, source_fps).
     Identical to extract_vlm_guidance_paired.py's own function -- see that
-    module's docstring for why this runs in a spawned subprocess (CUDA
-    context already initialized in the parent by the time any clip is
-    decoded; forking after CUDA init hangs at child startup)."""
-    parent_conn, child_conn = _MP_CTX.Pipe(duplex=False)
-    proc = _MP_CTX.Process(target=_decode_clip_worker, args=(child_conn, str(video_path), num_frames))
-    proc.start()
-    child_conn.close()
-    if parent_conn.poll(DECODE_TIMEOUT_S):
-        status, payload = parent_conn.recv()
-    else:
-        status, payload = "timeout", None
-    parent_conn.close()
-    proc.join(5)
-    if proc.is_alive():
-        proc.terminate()
-        proc.join()
-    if status == "timeout":
-        raise TimeoutError(f"video decode exceeded {DECODE_TIMEOUT_S}s on {video_path}")
-    if status == "err":
-        raise payload
-    return payload
+    module's docstring for why this runs in another process, spawned rather
+    than forked (CUDA is already initialized in the parent by now; forking
+    after CUDA init hangs at child startup); see common/decode_pool.py."""
+    pool = get_pool()
+    return pool.result(pool.submit(_decode_clip, str(video_path), num_frames), DECODE_TIMEOUT_S, video_path)
 
 
-def _decode_timestamps_worker(conn, video_path_str, target_times_seconds):
+def _decode_timestamps(video_path_str, target_times_seconds):
+    from decord import VideoReader, cpu
+
+    reader = VideoReader(video_path_str, ctx=cpu(0), num_threads=1)
+    total = int(len(reader))
+    if total < 1:
+        raise ValueError(f"no frames in {video_path_str}")
+    fps = float(reader.get_avg_fps())
+    fps_safe = fps if fps > 0 else 30.0
+    # Same seconds->index convention extract_ego4d_longaxis.py's own
+    # _extract_window_worker uses (int(t * fps)) -- these timestamps
+    # are the ACTUAL achieved frame centers from that original
+    # extraction (not the naively-requested window bounds), so
+    # re-deriving indices this way lands on the same frames (or the
+    # nearest decord has, if the source file changed) rather than
+    # resampling a fresh window and silently drifting from what the
+    # cached vlm_old/vlm_new were originally computed from.
+    indices = np.clip(
+        np.round(np.asarray(target_times_seconds, dtype=np.float64) * fps_safe).astype(np.int64),
+        0, total - 1,
+    )
+    frames = np.asarray(reader.get_batch(indices).asnumpy())
+    frames = np.ascontiguousarray(frames[..., :3].astype(np.uint8, copy=False))
     try:
-        from decord import VideoReader, cpu
-
-        reader = VideoReader(video_path_str, ctx=cpu(0), num_threads=1)
-        total = int(len(reader))
-        if total < 1:
-            raise ValueError(f"no frames in {video_path_str}")
-        fps = float(reader.get_avg_fps())
-        fps_safe = fps if fps > 0 else 30.0
-        # Same seconds->index convention extract_ego4d_longaxis.py's own
-        # _extract_window_worker uses (int(t * fps)) -- these timestamps
-        # are the ACTUAL achieved frame centers from that original
-        # extraction (not the naively-requested window bounds), so
-        # re-deriving indices this way lands on the same frames (or the
-        # nearest decord has, if the source file changed) rather than
-        # resampling a fresh window and silently drifting from what the
-        # cached vlm_old/vlm_new were originally computed from.
-        indices = np.clip(
-            np.round(np.asarray(target_times_seconds, dtype=np.float64) * fps_safe).astype(np.int64),
-            0, total - 1,
-        )
-        frames = np.asarray(reader.get_batch(indices).asnumpy())
-        frames = np.ascontiguousarray(frames[..., :3].astype(np.uint8, copy=False))
-        try:
-            timestamps = np.asarray(reader.get_frame_timestamp(indices), dtype=np.float64)
-            centers = (timestamps[:, 0] + timestamps[:, 1]) * 0.5
-        except Exception:
-            centers = indices.astype(np.float64) / fps_safe
-        conn.send(("ok", (frames, centers, fps)))
-    except Exception as e:
-        conn.send(("err", e))
-    finally:
-        conn.close()
+        timestamps = np.asarray(reader.get_frame_timestamp(indices), dtype=np.float64)
+        centers = (timestamps[:, 0] + timestamps[:, 1]) * 0.5
+    except Exception:
+        centers = indices.astype(np.float64) / fps_safe
+    return (frames, centers, fps)
 
 
 def decode_frames_at_timestamps(video_path, target_times_seconds):
@@ -140,27 +113,9 @@ def decode_frames_at_timestamps(video_path, target_times_seconds):
     decode_clip_with_timeout, so load_pair_live's two branches can share
     the rest of the pipeline unchanged. Same spawned-subprocess rationale
     as decode_clip_with_timeout (CUDA already initialized in the parent)."""
-    parent_conn, child_conn = _MP_CTX.Pipe(duplex=False)
-    proc = _MP_CTX.Process(
-        target=_decode_timestamps_worker,
-        args=(child_conn, str(video_path), list(target_times_seconds)),
-    )
-    proc.start()
-    child_conn.close()
-    if parent_conn.poll(DECODE_TIMEOUT_S):
-        status, payload = parent_conn.recv()
-    else:
-        status, payload = "timeout", None
-    parent_conn.close()
-    proc.join(5)
-    if proc.is_alive():
-        proc.terminate()
-        proc.join()
-    if status == "timeout":
-        raise TimeoutError(f"video decode exceeded {DECODE_TIMEOUT_S}s on {video_path}")
-    if status == "err":
-        raise payload
-    return payload
+    pool = get_pool()
+    task = pool.submit(_decode_timestamps, str(video_path), list(target_times_seconds))
+    return pool.result(task, DECODE_TIMEOUT_S, video_path)
 
 
 def infer_qwen_teacher_forced_live(args, model, processor, saved, device, past_frames, past_times, in_fps,

@@ -12,7 +12,6 @@ import argparse
 import collections
 import glob
 import json
-import multiprocessing as mp
 import os
 import random
 import sys
@@ -38,6 +37,7 @@ from common.jepa_injection_model import (  # noqa: E402
     select_layer_indices,
 )
 from common.cross_modal_bridge import CrossModalBridge, ForwardingAdapter  # noqa: E402
+from common.decode_pool import get_pool  # noqa: E402
 from common.lora import (  # noqa: E402
     apply_lora_to_all_layers, freeze_all_except_lora, lora_trainable_param_count, lora_state_dict,
 )
@@ -121,18 +121,6 @@ def clamp_frame_count(mp4_path, requested):
 
 DECODE_TIMEOUT_S = 60
 
-# By the time build_inputs() is first called, the parent process has already
-# initialized a CUDA context (the frozen VLM is loaded onto `device` earlier
-# in main()). fork() -- the default start method on Linux -- after CUDA init
-# is documented as unsafe by NVIDIA and manifests here as a near-universal
-# hang in the child: every single distinct clip timed out at exactly
-# DECODE_TIMEOUT_S with 0% GPU util and near-zero CPU, which isn't what a
-# slow *decode* looks like (that would vary per clip and burn CPU) -- it's
-# what a child stuck at startup on inherited, fork-unsafe CUDA driver state
-# looks like. spawn re-execs a fresh interpreter instead of forking, so the
-# child never touches the parent's CUDA context.
-_MP_CTX = mp.get_context("spawn")
-
 
 def _to_ipc_safe(obj):
     # torch registers a custom multiprocessing reducer for every Tensor
@@ -211,8 +199,8 @@ for _var, _val in (("MALLOC_ARENA_MAX", "2"), ("OMP_NUM_THREADS", "2"), ("MKL_NU
     os.environ.setdefault(_var, _val)
 
 
-def _decode_video_worker(conn, abs_path, requested_frames, prompt_text):
-    # Runs in a throwaway child process (see build_inputs) so a hung native
+def _decode_video(abs_path, requested_frames, prompt_text):
+    # Runs in a worker process (common/decode_pool.py) so a hung native
     # call on a badly corrupted clip can be killed from outside -- both
     # cv2.VideoCapture and decord.VideoReader are native/ffmpeg extensions,
     # and a call that never returns to Python can't be interrupted by a
@@ -234,68 +222,42 @@ def _decode_video_worker(conn, abs_path, requested_frames, prompt_text):
     # fresh instance of this same class of bug, not a one-off. A worker that
     # hits this limit raises MemoryError, caught by the except below exactly
     # like any other decode failure -- the item gets skipped, not the pod.
-    try:
-        import resource
-        resource.setrlimit(resource.RLIMIT_AS, (DECODE_WORKER_MEMORY_LIMIT_BYTES, DECODE_WORKER_MEMORY_LIMIT_BYTES))
-    except Exception:
-        pass  # platforms without RLIMIT_AS (non-Linux) -- best-effort, not load-bearing elsewhere
-    try:
-        nframes = clamp_frame_count(abs_path, requested_frames)
-        video_content = {
-            "type": "video", "video": f"file://{abs_path}",
-            "resized_height": 256, "resized_width": 256, "nframes": nframes,
-        }
-        messages = [{"role": "user", "content": [video_content, {"type": "text", "text": prompt_text}]}]
-        images, videos, video_kwargs = process_vision_info(
-            messages, image_patch_size=16, return_video_kwargs=True, return_video_metadata=True,
-        )
-        video_metadatas = None
-        if videos is not None:
-            videos, video_metadatas = zip(*videos)
-            videos, video_metadatas = list(videos), list(video_metadatas)
-        conn.send(("ok", _to_ipc_safe((nframes, images, videos, video_metadatas, video_kwargs))))
-    except Exception as e:
-        conn.send(("err", e))
-    finally:
-        conn.close()
+    nframes = clamp_frame_count(abs_path, requested_frames)
+    video_content = {
+        "type": "video", "video": f"file://{abs_path}",
+        "resized_height": 256, "resized_width": 256, "nframes": nframes,
+    }
+    messages = [{"role": "user", "content": [video_content, {"type": "text", "text": prompt_text}]}]
+    images, videos, video_kwargs = process_vision_info(
+        messages, image_patch_size=16, return_video_kwargs=True, return_video_metadata=True,
+    )
+    video_metadatas = None
+    if videos is not None:
+        videos, video_metadatas = zip(*videos)
+        videos, video_metadatas = list(videos), list(video_metadatas)
+    return _to_ipc_safe((nframes, images, videos, video_metadatas, video_kwargs))
 
 
 class DecodeHandle:
     """A video decode started via start_decode() but not yet waited on --
     see start_decode()'s own docstring for why splitting build_inputs() into
     start/finish halves exists at all (prefetch pipelining)."""
-    __slots__ = ("proc", "parent_conn", "abs_path", "prompt_text")
+    __slots__ = ("task", "abs_path", "prompt_text")
 
-    def __init__(self, proc, parent_conn, abs_path, prompt_text):
-        self.proc = proc
-        self.parent_conn = parent_conn
+    def __init__(self, task, abs_path, prompt_text):
+        self.task = task
         self.abs_path = abs_path
         self.prompt_text = prompt_text
 
 
 def start_decode(in_clip_path, prompt_text, max_frames=32):
-    """Spawns _decode_video_worker (see its own docstring for why it's a
-    separate process) and returns immediately without waiting for it --
-    call finish_decode() on the returned handle when the result is actually
-    needed. Splitting the spawn from the wait lets a caller start the NEXT
-    item's decode (CPU/ffmpeg-bound, and per this project's own analysis
-    likely dominated by spawn's fresh-interpreter + reimport cost even more
-    than the decode itself) while the GPU still has the CURRENT item's
-    forward pass in flight, instead of paying for decode serially in between
-    every GPU call -- confirmed via live nvidia-smi sampling on a
-    TempCompass eval run that the old fully-serial build_inputs() call left
-    the GPU at ~15% average utilization (sub-second bursts to 90%+, long
-    idle stretches in between). evaluate_logprob() is the one caller that
-    actually pipelines this way; every other build_inputs() call site in
-    this codebase stays synchronous (start_decode immediately followed by
-    finish_decode), unaffected.
-    """
+    """Starts decoding in a worker process and returns immediately; call
+    finish_decode() on the returned handle when the result is needed. A caller
+    can so have the next items' decodes running while the GPU works on the
+    current one (evaluate_logprob does)."""
     abs_path = os.path.abspath(in_clip_path)
-    parent_conn, child_conn = _MP_CTX.Pipe(duplex=False)
-    proc = _MP_CTX.Process(target=_decode_video_worker, args=(child_conn, abs_path, max_frames, prompt_text))
-    proc.start()
-    child_conn.close()  # parent's copy of the write end; child still holds its own
-    return DecodeHandle(proc, parent_conn, abs_path, prompt_text)
+    task = get_pool(DECODE_WORKER_MEMORY_LIMIT_BYTES).submit(_decode_video, abs_path, max_frames, prompt_text)
+    return DecodeHandle(task, abs_path, prompt_text)
 
 
 def finish_decode(handle):
@@ -303,20 +265,7 @@ def finish_decode(handle):
     out), and returns the raw (nframes, images, videos, video_metadatas,
     video_kwargs) tuple -- pass this to build_inputs_from_decoded() to get
     the actual model inputs."""
-    if handle.parent_conn.poll(DECODE_TIMEOUT_S):
-        status, payload = handle.parent_conn.recv()
-    else:
-        status, payload = "timeout", None
-    handle.parent_conn.close()
-    handle.proc.join(5)
-    if handle.proc.is_alive():
-        handle.proc.terminate()
-        handle.proc.join()
-    if status == "timeout":
-        raise TimeoutError(f"video decode exceeded {DECODE_TIMEOUT_S}s on {handle.abs_path}")
-    if status == "err":
-        raise payload
-    return _from_ipc_safe(payload)
+    return _from_ipc_safe(get_pool().result(handle.task, DECODE_TIMEOUT_S, handle.abs_path))
 
 
 def build_inputs_from_decoded(processor, abs_path, prompt_text, decoded):
@@ -488,6 +437,15 @@ class AccTally:
             c[0] += int(is_correct)
             c[1] += 1
 
+    @classmethod
+    def merge(cls, item_lists):
+        """One tally from several shards' .items."""
+        out = cls()
+        for items in item_lists:
+            for pid, difficulty, correct in items:
+                out.add({"pid": pid, "difficulty": difficulty}, correct)
+        return out
+
     @property
     def acc(self):
         return self.n_correct / max(self.n_total, 1)
@@ -536,7 +494,24 @@ def _start_item_decode(item, rng, precompute_cache_dir=None):
 
 
 def evaluate_logprob(model, processor, hook, injector, items, injection_site, n_tokens, placeholder_id, device, rng,
-                      prefetch_depth=4, precompute_cache_dir=None, symmetric=False):
+                      prefetch_depth=2, precompute_cache_dir=None, symmetric=False, shard=(0, 1)):
+    """shard=(rank, world_size): score only items[rank::world_size], each with the
+    option order it would get in an unsharded call; merge with AccTally.merge()."""
+    rank, world_size = shard
+    if world_size > 1:
+        own, rngs = [], []
+        for i, item in enumerate(items):
+            if i % world_size == rank:
+                own.append(item)
+                rngs.append(random.Random())
+                rngs[-1].setstate(rng.getstate())
+            try:
+                build_option_block(item, rng)  # advance past this item's draw
+            except Exception:
+                pass  # reported when its own rank scores it
+        items = own
+    else:
+        rngs = [rng] * len(items)
     if symmetric:
         precompute_cache_dir = None  # cached inputs hold one A/B order only
     was_model_training, was_injector_training = model.training, injector.training
@@ -547,26 +522,15 @@ def evaluate_logprob(model, processor, hook, injector, items, injection_site, n_
     injector.eval()
     tally = AccTally()
     seen_exc_types = set()
-    # Concurrent decode queue, depth `prefetch_depth`: a look-ahead-1 version
-    # of this (kick off item i+1's decode during item i's GPU compute) was
-    # tried first and measured no improvement -- live nvidia-smi sampling on
-    # a real eval run stayed at ~15% average utilization either way, because
-    # each item's GPU compute (~1s, two forward passes) is far shorter than
-    # its decode (each _decode_video_worker call spawns a fresh Python
-    # interpreter that reimports torch/cv2/decord/qwen_vl_utils, likely
-    # 10s+ per item), so overlapping only ONE decode with ONE compute hides
-    # only a small fraction of the wait. Keeping `prefetch_depth` decodes
-    # in flight at once (real OS-level parallelism -- each is spawned as its
-    # own process, not a thread) lets the CPU-bound decode workers run
-    # concurrently, sized to the pod's own CPU request (default 4, matching
-    # this project's eval job templates' `cpu: "4"`).
+    # Keep `prefetch_depth` decodes in flight, each in its own worker process, so
+    # they overlap the GPU's work on the current item.
     next_to_start = 0
     queue = collections.deque()
 
     def _top_up():
         nonlocal next_to_start
         while next_to_start < len(items) and len(queue) < prefetch_depth:
-            queue.append(_start_item_decode(items[next_to_start], rng, precompute_cache_dir))
+            queue.append(_start_item_decode(items[next_to_start], rngs[next_to_start], precompute_cache_dir))
             next_to_start += 1
 
     _top_up()
@@ -577,13 +541,13 @@ def evaluate_logprob(model, processor, hook, injector, items, injection_site, n_
             try:
                 if not cur_ok:
                     raise cur_payload
-                feats_np = load_vjepa_in_feats(item["in_clip"])
                 if cur_payload[0] == "cached":
                     _, correct_letter, inputs = cur_payload
                 else:
                     option_lines, correct_letter, prompt_text, handle = cur_payload
                     decoded = finish_decode(handle)
                     inputs = build_inputs_from_decoded(processor, handle.abs_path, prompt_text, decoded)
+                feats_np = load_vjepa_in_feats(item["in_clip"])
                 model_inputs = prepare_model_inputs(inputs, injection_site, n_tokens, placeholder_id)
                 model_inputs = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in model_inputs.items()}
 

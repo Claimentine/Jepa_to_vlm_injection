@@ -67,25 +67,10 @@ failing to load) -- required so the collective call sequence matches across
 ranks regardless of which sub-branches fired on which rank this step.
 Falls back to plain single-process behavior when WORLD_SIZE is unset/1.
 
-Validation/checkpointing are rank-0-only (real VLM inference over
---max_val_items items -- redundant and slow to duplicate on every rank).
-Confirmed 2026-09-20 the hard way (job-33's first DDP smoke test) that
-without an explicit dist.barrier() right after that block, non-main ranks
-race ahead to the next step's backward()+sync_gradients() while rank 0 is
-still validating, and hang on an all_reduce rank 0 hasn't reached yet --
-NCCL's watchdog then kills the whole job with a collective-timeout error
-after its default 10 minutes. Fixed with a barrier every rank hits right
-after the val/checkpoint block. A 30-minute process-group timeout covered
-that, but not the FINAL rev_test evaluation after the training loop ends
-(confirmed 2026-09-22, job-33's second DDP smoke test) -- that pass is
-also rank-0-only, running over the full reverse test split (~1700+ items
-for this project's VANS cache), so it can itself take longer than
-periodic validation. The trailing dist.barrier() before
-dist.destroy_process_group() already synchronizes ranks there correctly;
-timeout headroom was bumped to 3 hours, which job-118 (2026-10-28) still
-blew through on a congested shared PVC -- see --max_test_items below,
-added after that crash so this eval can be capped like every other
---max_*_items pass instead of relying on storage staying fast enough.
+Validation and the final reverse test are split over the ranks (items
+[rank::world_size]) and merged, so no GPU sits idle while another one evaluates
+(with rank 0 alone, job-216's other two A100s waited ~2.8 h per validation).
+Only rank 0 writes logs and checkpoints; a dist.barrier() follows each one.
 """
 import argparse
 import collections
@@ -95,7 +80,14 @@ import math
 import os
 import random
 import sys
+import time
 import traceback
+
+# Before torch is imported: by default it starts one thread per core of the NODE. On a
+# 64-core node with a 1-CPU pod the threads spend most of the time throttled (job-217:
+# ~10 s of every ~30 s pair, GPU idle).
+for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_var, "2")
 
 import torch
 import torch.distributed as dist
@@ -131,24 +123,45 @@ def is_ddp():
 
 
 def setup_ddp():
-    # Default NCCL collective timeout (10 min) was too tight: rank 0 does a
-    # chunk of unguarded, rank-0-only real inference (periodic validation
-    # over --max_val_items, AND -- confirmed 2026-09-22, job-33's second DDP
-    # smoke test -- the FINAL rev_test evaluation after the training loop
-    # ends, which is NOT capped by any --max_*_items flag and runs over the
-    # full reverse test split, on the order of ~1700+ items for this
-    # project's VANS cache). Other ranks only catch up at the explicit
-    # dist.barrier() calls this script adds (mid-loop after val/checkpoint,
-    # and at the very end) -- 30 minutes was enough for periodic validation
-    # but not quite enough for that final full-test-set pass. 3 hours gives
-    # real headroom for a full-scale run without needing to reason precisely
-    # about how long the uncapped final eval takes.
-    dist.init_process_group(backend="nccl", timeout=datetime.timedelta(hours=3))
+    # Above NCCL's default 10 min: ranks wait for each other after validation, whose
+    # shards don't finish together. Not higher, so a dead rank can't keep the others'
+    # GPUs idle for long.
+    dist.init_process_group(backend="nccl", timeout=datetime.timedelta(minutes=45))
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     return rank, world_size, local_rank
+
+
+def sharded_eval(fn, world_size):
+    """Runs fn() (this rank's share of an evaluation) and returns every rank's
+    result, in rank order. If it raises on any rank, every rank raises, instead
+    of the others waiting in the next collective until the timeout."""
+    try:
+        out = (None, fn())
+    except Exception as e:
+        traceback.print_exc()
+        out = (f"{type(e).__name__}: {e}", None)
+    outs = [out]
+    if world_size > 1:
+        outs = [None] * world_size
+        dist.all_gather_object(outs, out)
+    errors = [f"rank {r}: {err}" for r, (err, _) in enumerate(outs) if err]
+    if errors:
+        raise RuntimeError("evaluation failed on " + "; ".join(errors))
+    return [res for _, res in outs]
+
+
+def merge_rev_metrics(shards):
+    """rev.evaluate() results of several shards -> (item-weighted means, total n)."""
+    n = sum(k for _, k in shards)
+    return {key: sum(m[key] * k for m, k in shards) / max(n, 1) for key in shards[0][0]}, n
+
+
+def save_atomic(obj, path):
+    torch.save(obj, path + ".tmp")
+    os.replace(path + ".tmp", path)
 
 
 VAL_SEED_OFFSET = 7919  # validation's own option-order seed: args.seed + this
@@ -513,7 +526,7 @@ def main():
         from common.live_vlm_guidance import register_decoder_hooks_on_model
         qwen_guidance_saved, _layers_path = register_decoder_hooks_on_model(model, args.qwen_guidance_layers)
 
-    def get_rev_pair(pid):
+    def get_rev_pair(pid, prepared=None):
         # rev.evaluate (used for both periodic val and the final test
         # eval below) takes this callable instead of a bare cache_dir, so
         # it transparently reuses whichever of the two paths --live_vlm
@@ -521,8 +534,31 @@ def main():
         if args.live_vlm:
             return rev.load_pair_live(
                 args.cache_dir, pid, device, model, processor, qwen_guidance_saved, qwen_guidance_args,
+                prepared=prepared,
             )
         return rev.load_pair(args.cache_dir, pid, device)
+
+    # the part of get_rev_pair that background threads can do ahead of time
+    prepare_rev = (lambda pid: rev.prepare_pair_live(args.cache_dir, pid)) if args.live_vlm else None
+
+    def prepare_train_pair(job):
+        """Disk reads and video decodes of one (forward, reverse) training pair.
+        Each half is (result, None) or (None, exception), so one failing doesn't
+        lose the other."""
+        fwd_item, rev_pid, prompt_text = job
+
+        def load_fwd():
+            handle = fwd.start_decode(fwd_item["in_clip"], prompt_text)
+            return handle.abs_path, fwd.finish_decode(handle), fwd.load_vjepa_in_feats(fwd_item["in_clip"])
+
+        halves = []
+        for load in (load_fwd if prompt_text is not None else None,
+                     (lambda: prepare_rev(rev_pid)) if prepare_rev else None):
+            try:
+                halves.append((load() if load else None, None))
+            except Exception as e:
+                halves.append((None, e))
+        return halves
 
     model.eval()
     # The VLM stays in eval(); only the LoRA adapters' dropout trains (--lora_vlm_dropout).
@@ -595,8 +631,7 @@ def main():
         resume_step = ckpt["step"]
         if is_main:
             print(f"[INFO] resumed injector/predictor/bridge weights from {args.resume_from} "
-                  f"(checkpoint step={resume_step}); optimizer state and best_*_val trackers "
-                  f"restart fresh", flush=True)
+                  f"(checkpoint step={resume_step}); best_*_val trackers restart fresh", flush=True)
 
     if args.lora_predictor:
         # Applied AFTER --resume_from's load_state_dict (if any) -- that
@@ -635,6 +670,17 @@ def main():
         # -- only add this group when --lora_vlm actually produced params.
         opt_param_groups.append({"params": vlm_lora_params, "lr": vlm_lr})
     opt = torch.optim.AdamW(opt_param_groups)
+    if args.resume_from:
+        opt_path = os.path.join(os.path.dirname(args.resume_from), "optimizer_last.pt")
+        saved = torch.load(opt_path, map_location="cpu", weights_only=False) if os.path.exists(opt_path) else {}
+        if saved.get("step") == resume_step and saved.get("shapes") == [tuple(p.shape) for p in all_params]:
+            # moments only: the learning rates come from this run's flags and schedule
+            opt.load_state_dict({**opt.state_dict(), "state": saved["state"]})
+            if is_main:
+                print(f"[INFO] resumed AdamW state from {opt_path}", flush=True)
+        elif is_main:
+            print(f"[INFO] no AdamW state for step {resume_step}; the moments restart from zero", flush=True)
+        del saved
     if is_ddp():
         broadcast_params(all_params)
         fp = params_fingerprint(all_params)
@@ -778,13 +824,30 @@ def main():
         if epoch < start_epoch:
             continue  # already trained on by the checkpoint's run
         first_opt_i = start_opt_i if epoch == start_epoch else 0
+
+        def train_jobs():
+            # Option orders are drawn here, in item order, whatever the prefetch depth.
+            for i in range(first_opt_i * args.grad_accum_steps, opt_steps_per_epoch * args.grad_accum_steps):
+                fwd_item, prompt_text = my_fwd_train[i], None
+                options[i] = None
+                if args.precompute_cache_dir is None:
+                    try:
+                        options[i] = fwd.build_option_block(fwd_item, option_rng)
+                        prompt_text = fwd.build_prompt_text(fwd_item["question"], options[i][0])
+                    except Exception as e:
+                        options[i] = e
+                yield fwd_item, my_rev_train[i], prompt_text
+
+        options = {}
+        pairs = rev.prefetched(prepare_train_pair, train_jobs(), depth=3)
         for opt_i in range(first_opt_i, opt_steps_per_epoch):
             n_ok = 0
             micro_logs = []
             for micro in range(args.grad_accum_steps):
                 i = opt_i * args.grad_accum_steps + micro
-                fwd_item = my_fwd_train[i]
-                rev_pid = my_rev_train[i]
+                (fwd_item, rev_pid, prompt_text), future = next(pairs)
+                (fwd_data, fwd_err), (rev_data, rev_err) = future.result()
+                drawn = options.pop(i)
 
                 total_loss = torch.zeros((), device=device)
                 log_entry = {}
@@ -798,22 +861,33 @@ def main():
                     if cached is not None:
                         inputs, correct_letter = cached
                     else:
-                        option_lines, correct_letter = fwd.build_option_block(fwd_item, option_rng)
-                        prompt_text = fwd.build_prompt_text(fwd_item["question"], option_lines)
-                        handle = fwd.start_decode(fwd_item["in_clip"], prompt_text)
-                        decoded = fwd.finish_decode(handle)
-                        inputs = fwd.build_inputs_from_decoded(processor, handle.abs_path, prompt_text, decoded)
+                        if drawn is None:
+                            drawn = fwd.build_option_block(fwd_item, option_rng)  # not in the precompute cache
+                        if isinstance(drawn, Exception):
+                            raise drawn
+                        option_lines, correct_letter = drawn
+                        if fwd_err is not None:
+                            raise fwd_err
+                        if fwd_data is None:
+                            prompt_text = fwd.build_prompt_text(fwd_item["question"], option_lines)
+                            (fwd_data, fwd_err), _ = prepare_train_pair((fwd_item, rev_pid, prompt_text))
+                            if fwd_err is not None:
+                                raise fwd_err
+                        abs_path, decoded, feats_np = fwd_data
+                        inputs = fwd.build_inputs_from_decoded(processor, abs_path, prompt_text, decoded)
                     model_inputs = fwd.prepare_model_inputs(inputs, "cross_attn", n_tokens, placeholder_id)
                     model_inputs = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in model_inputs.items()}
                     if args.symmetric_options:
                         # same decoded frames, A/B swapped
                         swapped = fwd.build_inputs_from_decoded(
-                            processor, handle.abs_path,
+                            processor, abs_path,
                             fwd.build_prompt_text(fwd_item["question"], fwd.swap_option_lines(option_lines)),
                             decoded)
                         swapped = fwd.prepare_model_inputs(swapped, "cross_attn", n_tokens, placeholder_id)
                         swapped = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in swapped.items()}
-                    jepa_feats = torch.from_numpy(fwd.load_vjepa_in_feats(fwd_item["in_clip"])).unsqueeze(0).to(device)
+                    if cached is not None:
+                        feats_np = fwd.load_vjepa_in_feats(fwd_item["in_clip"])
+                    jepa_feats = torch.from_numpy(feats_np).unsqueeze(0).to(device)
                     pooled_jepa = jepa_feats.mean(dim=(1, 2))
                     condition = injector.condition(jepa_feats)
                     hook.set(condition)
@@ -860,7 +934,9 @@ def main():
                 rev_ok = False
                 pooled_vlm = None
                 try:
-                    in_feats, out_feats, extras = get_rev_pair(rev_pid)
+                    if rev_err is not None:
+                        raise rev_err
+                    in_feats, out_feats, extras = get_rev_pair(rev_pid, rev_data)
                     pooled_vlm = extras["vlm_old"].mean(dim=(0, 1), keepdim=True)
                     metrics = rev.forward_step(predictor, in_feats, out_feats, extras, "crossattn", device)
                     rev_loss = metrics["pred_loss"]
@@ -1024,23 +1100,34 @@ def main():
                 }
                 if args.lora_vlm:
                     ckpt_step["vlm_lora_state"] = lora_state_dict(model)
-                torch.save(ckpt_step, os.path.join(run_dir, f"step_{step}.pt"))
+                save_atomic(ckpt_step, os.path.join(run_dir, f"step_{step}.pt"))
+                # One file, overwritten: it makes resuming from the newest step_*.pt exact.
+                save_atomic({"step": step, "shapes": [tuple(p.shape) for p in all_params],
+                             "state": opt.state_dict()["state"]}, os.path.join(run_dir, "optimizer_last.pt"))
                 print(f"[epoch {epoch} step {step}] saved checkpoint -> step_{step}.pt", flush=True)
 
-            if is_main and step % args.val_every_steps == 0:
+            if step % args.val_every_steps == 0:
                 if lora_dropout_on:
                     set_lora_dropout(model, False)
-                fwd_val_tally = fwd.evaluate_logprob(
+                val_t0 = time.time()
+                fwd_val_tally = fwd.AccTally.merge(sharded_eval(lambda: fwd.evaluate_logprob(
                     model, processor, hook, injector, fwd_val, "cross_attn", n_tokens, placeholder_id, device,
                     random.Random(args.seed + VAL_SEED_OFFSET),
-                    symmetric=args.symmetric_options,
-                )
-                print(f"[epoch {epoch} step {step}] forward val: {fwd_val_tally.summary_str()}", flush=True)
-                rev_val_metrics, n_rev_val = rev.evaluate(predictor, get_rev_pair, rev_val, "crossattn", device)
+                    symmetric=args.symmetric_options, shard=(rank, world_size),
+                ).items, world_size))
+                rev_val_metrics, n_rev_val = merge_rev_metrics(sharded_eval(
+                    lambda: rev.evaluate(predictor, get_rev_pair, rev_val[rank::world_size], "crossattn", device,
+                                         prepare=prepare_rev),
+                    world_size))
+                if lora_dropout_on:
+                    set_lora_dropout(model, True)
+
+            if is_main and step % args.val_every_steps == 0:
                 print(f"[epoch {epoch} step {step}] fwd_val_acc={fwd_val_tally.summary_str()}  "
-                      f"rev_val_mse={rev_val_metrics['pred_loss']:.4f} (n={n_rev_val})", flush=True)
+                      f"rev_val_mse={rev_val_metrics['pred_loss']:.4f} (n={n_rev_val})  "
+                      f"n_fwd={fwd_val_tally.n_total}  took {(time.time() - val_t0) / 60:.1f} min", flush=True)
                 log_f.write(json.dumps({
-                    "step": step,
+                    "step": step, "n_fwd_val": fwd_val_tally.n_total, "n_rev_val": n_rev_val,
                     "fwd_val_acc": fwd_val_tally.acc, "fwd_val_acc_by_difficulty": fwd_val_tally.acc_by_difficulty,
                     "rev_val_mse": rev_val_metrics["pred_loss"],
                     "rev_val_latent_dist": rev_val_metrics["pred_latent_dist"],
@@ -1056,31 +1143,17 @@ def main():
                                 "injector_state": injector.state_dict(), "bridge_state": bridge.state_dict()}
                     if args.lora_vlm:
                         ckpt_fwd["vlm_lora_state"] = lora_state_dict(model)
-                    torch.save(ckpt_fwd, os.path.join(run_dir, "best_forward.pt"))
+                    save_atomic(ckpt_fwd, os.path.join(run_dir, "best_forward.pt"))
                 if rev_val_metrics["pred_loss"] < best_rev_val_mse:
                     best_rev_val_mse = rev_val_metrics["pred_loss"]
                     ckpt_rev = {"step": step, "val_mse": rev_val_metrics["pred_loss"],
                                 "predictor_state": predictor.state_dict(), "bridge_state": bridge.state_dict()}
                     if args.lora_vlm:
                         ckpt_rev["vlm_lora_state"] = lora_state_dict(model)
-                    torch.save(ckpt_rev, os.path.join(run_dir, "best_reverse.pt"))
-                if lora_dropout_on:
-                    set_lora_dropout(model, True)
+                    save_atomic(ckpt_rev, os.path.join(run_dir, "best_reverse.pt"))
 
-            # `step` is incremented identically on every rank (all ranks run
-            # the same n_steps_per_epoch in lockstep -- see the known,
-            # accepted continue-on-total-failure edge case above), so every
-            # rank evaluates step % args.val_every_steps identically -- but
-            # only rank 0 actually RUNS the validation/checkpoint block above
-            # (real VLM inference over --max_val_items items, genuinely slow,
-            # confirmed 2026-09-20 to exceed NCCL's default 10-minute
-            # collective timeout on job-33's first DDP smoke test). Without
-            # this barrier, non-main ranks race ahead to the NEXT step's
-            # backward()+sync_gradients() while rank 0 is still validating,
-            # and hang on an all_reduce rank 0 hasn't reached yet ->
-            # "Watchdog caught collective operation timeout". Every rank
-            # must wait here so nobody starts the next step's collectives
-            # before rank 0 is done.
+            # `step` is the same on every rank, so all of them reach this barrier
+            # together after rank 0's checkpoint writes.
             did_rank0_only_work = (step % args.val_every_steps == 0) or (
                 args.save_every_steps and step % args.save_every_steps == 0
             )
@@ -1095,27 +1168,29 @@ def main():
         if args.max_steps and step >= args.max_steps:
             break
 
+    set_lora_dropout(model, False)
+    best_reverse_path = os.path.join(run_dir, "best_reverse.pt")
+    if os.path.exists(best_reverse_path):
+        # Restore everything the best checkpoint's reverse path ran with:
+        # the predictor reads guidance through bridge.vlm_to_jepa (a
+        # ForwardingAdapter, so the bridge is NOT in predictor_state), and
+        # under --live_vlm the guidance itself comes from the VLM LoRA.
+        # Loading predictor_state alone tested a mix of the best predictor
+        # with the final bridge/LoRA.
+        best_rev = torch.load(best_reverse_path, map_location=device, weights_only=False)
+        predictor.load_state_dict(best_rev["predictor_state"])
+        bridge.load_state_dict(best_rev["bridge_state"])
+        if args.lora_vlm and "vlm_lora_state" in best_rev:
+            load_lora_state_dict(model, best_rev["vlm_lora_state"])
+        if is_main:
+            print(f"[INFO] reverse test: restored predictor, bridge"
+                  f"{' and VLM LoRA' if args.lora_vlm and 'vlm_lora_state' in best_rev else ''} "
+                  f"from best_reverse.pt (step {best_rev.get('step')})", flush=True)
+    test_pids = rev_test[:args.max_test_items] if args.max_test_items else rev_test
+    rev_test_metrics, n_rev_test = merge_rev_metrics(sharded_eval(
+        lambda: rev.evaluate(predictor, get_rev_pair, test_pids[rank::world_size], "crossattn", device,
+                             prepare=prepare_rev), world_size))
     if is_main:
-        set_lora_dropout(model, False)
-        best_reverse_path = os.path.join(run_dir, "best_reverse.pt")
-        if os.path.exists(best_reverse_path):
-            # Restore everything the best checkpoint's reverse path ran with:
-            # the predictor reads guidance through bridge.vlm_to_jepa (a
-            # ForwardingAdapter, so the bridge is NOT in predictor_state), and
-            # under --live_vlm the guidance itself comes from the VLM LoRA.
-            # Loading predictor_state alone tested a mix of the best predictor
-            # with the final bridge/LoRA.
-            best_rev = torch.load(best_reverse_path, map_location=device, weights_only=False)
-            predictor.load_state_dict(best_rev["predictor_state"])
-            bridge.load_state_dict(best_rev["bridge_state"])
-            if args.lora_vlm and "vlm_lora_state" in best_rev:
-                load_lora_state_dict(model, best_rev["vlm_lora_state"])
-            if is_main:
-                print(f"[INFO] reverse test: restored predictor, bridge"
-                      f"{' and VLM LoRA' if args.lora_vlm and 'vlm_lora_state' in best_rev else ''} "
-                      f"from best_reverse.pt (step {best_rev.get('step')})", flush=True)
-        rev_test_metrics, n_rev_test = rev.evaluate(
-            predictor, get_rev_pair, rev_test, "crossattn", device, max_items=args.max_test_items)
         print(f"[TEST] reverse n={n_rev_test} {rev_test_metrics}", flush=True)
         with open(os.path.join(run_dir, "rev_test_metrics.json"), "w") as f:
             json.dump({"n_test": n_rev_test, **rev_test_metrics}, f, indent=2)
