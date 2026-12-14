@@ -100,12 +100,12 @@ spec:
           resources:
             requests:
               cpu: "1"
-              memory: "28Gi"
+              memory: "16Gi"
               ephemeral-storage: "4Gi"
               nvidia.com/a100: "1"
             limits:
               cpu: "1.2"
-              memory: "32Gi"
+              memory: "19Gi"
               ephemeral-storage: "6Gi"
               nvidia.com/a100: "1"
           volumeMounts:
