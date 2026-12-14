@@ -4,8 +4,8 @@
 # grad_accum 2 = 2 pairs per optimizer step as in job-210. Differs from job-210: reverse split
 # (clean by v4 video, plus Ego4D) and stage 1 trained from scratch (job-210 started from
 # job-200's step 1000, whose reverse data overlapped forward val/test videos).
-# 1 CPU: on 2026-12-13 pods asking for 4 or 2 CPUs found no A100 node with that many free, so
-# video decoding may be the bottleneck; check steps/h once it runs.
+# 1 CPU / 16Gi: all a busy A100 node had free on 2026-12-13. Runs ~60 steps/h; a 2-CPU copy
+# started alongside ran at the same speed (decoding is mostly one thread), so it was stopped.
 # Reverse test numbers are NOT comparable with job-210's (different test pairs).
 apiVersion: batch/v1
 kind: Job
