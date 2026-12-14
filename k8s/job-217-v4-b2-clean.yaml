@@ -4,6 +4,8 @@
 # grad_accum 2 = 2 pairs per optimizer step as in job-210. Differs from job-210: reverse split
 # (clean by v4 video, plus Ego4D) and stage 1 trained from scratch (job-210 started from
 # job-200's step 1000, whose reverse data overlapped forward val/test videos).
+# 1 CPU: on 2026-12-13 pods asking for 4 or 2 CPUs found no A100 node with that many free, so
+# video decoding may be the bottleneck; check steps/h once it runs.
 # Reverse test numbers are NOT comparable with job-210's (different test pairs).
 apiVersion: batch/v1
 kind: Job
@@ -97,12 +99,12 @@ spec:
               value: decord
           resources:
             requests:
-              cpu: "4"
+              cpu: "1"
               memory: "28Gi"
               ephemeral-storage: "4Gi"
               nvidia.com/a100: "1"
             limits:
-              cpu: "4.8"
+              cpu: "1.2"
               memory: "32Gi"
               ephemeral-storage: "6Gi"
               nvidia.com/a100: "1"
