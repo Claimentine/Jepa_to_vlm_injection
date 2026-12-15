@@ -409,6 +409,10 @@ def main():
                           "right after training finished and saved its last checkpoint. Set this for any "
                           "DDP run so a slow storage day degrades the final test number instead of killing "
                           "the whole job after all the real training work is already done.")
+    ap.add_argument("--eval_only", action="store_true",
+                    help="load --resume_from, score it on the forward val and test splits and the reverse "
+                         "val and test splits (capped by --max_val_items / --max_test_items), write "
+                         "eval_step_<N>.json into --out_dir and exit without training")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out_dir", default=os.path.join(fwd.BASE, "raw_data/joint_coupled_normalized_runs"))
     ap.add_argument("--resume_from", default=None,
@@ -703,6 +707,44 @@ def main():
         print(f"[INFO] optimizer: lr={args.lr} vlm_lr={vlm_lr} "
               f"({'own param group' if vlm_lora_params else 'no vlm_lora_params, group omitted'}) "
               f"grad_clip_norm={args.grad_clip_norm} lr_schedule={args.lr_schedule}", flush=True)
+
+    if args.eval_only:
+        if not args.resume_from:
+            ap.error("--eval_only needs --resume_from")
+        set_lora_dropout(model, False)
+        fwd_test = [it for it in fwd_split.get("test", []) if fwd.has_features(it)]
+        if args.max_test_items:
+            fwd_test = fwd_test[: args.max_test_items]
+        rev_test_eval = rev_test[: args.max_test_items] if args.max_test_items else rev_test
+        results = {"checkpoint": args.resume_from, "step": resume_step}
+        for name, fwd_items, rev_items in (("val", fwd_val, rev_val), ("test", fwd_test, rev_test_eval)):
+            t0 = time.time()
+            # same option-order seed as the periodic validation, so val reproduces its number
+            tally = fwd.AccTally.merge(sharded_eval(lambda: fwd.evaluate_logprob(
+                model, processor, hook, injector, fwd_items, "cross_attn", n_tokens, placeholder_id, device,
+                random.Random(args.seed + VAL_SEED_OFFSET),
+                symmetric=args.symmetric_options, shard=(rank, world_size),
+            ).items, world_size))
+            rev_metrics, n_rev = merge_rev_metrics(sharded_eval(
+                lambda: rev.evaluate(predictor, get_rev_pair, rev_items[rank::world_size], "crossattn", device,
+                                     prepare=prepare_rev),
+                world_size))
+            results[name] = {"n_fwd_listed": len(fwd_items), "n_fwd": tally.n_total, "fwd_acc": tally.acc,
+                             "fwd_acc_by_difficulty": tally.acc_by_difficulty,
+                             "n_rev": n_rev, "rev_mse": rev_metrics["pred_loss"],
+                             "rev_latent_dist": rev_metrics["pred_latent_dist"],
+                             "rev_cosine_dist": rev_metrics["pred_latent_cosine_distance"],
+                             "minutes": (time.time() - t0) / 60}
+            if is_main:
+                print(f"[EVAL] {name}: {json.dumps(results[name])}", flush=True)
+        if is_main:
+            with open(os.path.join(run_dir, f"eval_step_{resume_step}.json"), "w") as f:
+                json.dump(results, f, indent=2)
+            print(f"[EVAL_DONE] {json.dumps(results)}", flush=True)
+        if is_ddp():
+            dist.barrier()
+            dist.destroy_process_group()
+        return
 
     normalizer = LossNormalizer(decay=args.loss_norm_decay, disabled=args.disable_norm)
 

@@ -1,0 +1,157 @@
+# Step 218: score job-217's step_2750.pt (B2, 1 A100, clean split) on the forward val and TEST
+# splits and the reverse val and test splits. job-217 itself stopped at step 2992 on 2026-12-15:
+# it waited forever on one cache file that CephFS stopped serving, so it never reached its
+# step-3000 validation and final test. Val should reproduce job-217's logged step-2750 numbers
+# (fwd 0.8635, rev MSE 8.4955); test is the first forward test number of any joint run.
+# Before the eval it tries the unreadable file once through common/file_timeout.py.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ruixin-v4-b2-clean-eval2750
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: topology.kubernetes.io/region
+                    operator: In
+                    values:
+                      - us-west
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values:
+                      - NVIDIA-A100-SXM4-80GB
+                      - NVIDIA-A100-80GB-PCIe
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values:
+                      - node-2-3.sdsc.optiputer.net
+                      - node-2-4.sdsc.optiputer.net
+      containers:
+        - name: eval
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command:
+            - "bash"
+          args:
+            - "-c"
+            - |
+              set -euo pipefail
+              PY=/home/jovyan/conda-envs/qwen3vl/bin/python
+              REPO=/code/Jepa_to_vlm_injection
+              RUNS=/data/raw_data/v4_b2_clean_runs
+              cd "$REPO"
+              mkdir -p "$VANS_WORK_ROOT"
+              ln -sfn /data/hf_data/vans_injection_backup "$VANS_WORK_ROOT/clips"
+              ln -sfn /data/hf_data/vans_injection_backup "$VANS_WORK_ROOT/vjepa_cache_full"
+              echo "node: $NODE_NAME"
+              nvidia-smi --query-gpu=index,name,memory.total --format=csv
+              mkdir -p "$RUNS"
+              BAD=/data/vans_work_ego4d_expansion/cache/ego4d_exp2_narration_427a7772-250b-4f0b-a30b-6179ab33ec3a_28.npz
+              timeout 300 "$PY" -c "import sys, time; sys.path.insert(0, '.'); from common.file_timeout import np_load_with_timeout as f; t = time.time()
+              try:
+                  print('bad file read OK:', f(sys.argv[1]).files, round(time.time() - t, 1), 's')
+              except Exception as e:
+                  print('bad file:', type(e).__name__, e, round(time.time() - t, 1), 's')" "$BAD" || echo "bad-file check exited $?"
+              "$PY" vans_qa/full_scale/train_joint_coupled_normalized.py \
+                --qa_split /data/raw_data/qa_split_temporal_v4.json \
+                --cache_dir /data/vans_work/rev_cache_merged_v4 \
+                --rev_qa_split /data/raw_data/qa_split_reverse_merged_v4.json \
+                --disable_norm \
+                --cycle_loss_weight 0 \
+                --bridge_hidden_dim 2048 \
+                --live_vlm \
+                --symmetric_options \
+                --grad_clip_norm 1.0 \
+                --grad_accum_steps 2 \
+                --lora_vlm --lora_vlm_r 32 --lora_vlm_alpha 64 \
+                --lr 1e-5 --vlm_lr 2.5e-5 \
+                --lr_schedule two_stage --stage2_start_step 1000 --vlm_warmup_steps 200 --vlm_lr_decay cosine \
+                --resume_from "$RUNS/step_2750.pt" --eval_only \
+                --epochs 6 \
+                --max_steps 3000 \
+                --val_every_steps 250 \
+                --save_every_steps 250 \
+                --max_val_items 500 \
+                --max_test_items 500 \
+                --out_dir "$RUNS" 2>&1 \
+                | tee "$RUNS/eval_step_2750.log"
+              echo "SCRIPT_DONE"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: VANS_ROOT
+              value: /data
+            - name: VANS_WORK_ROOT
+              value: /data/vans_work
+            - name: THINKJEPA_ROOT
+              value: /home/jovyan/ThinkJEPA
+            - name: HF_HOME
+              value: /data/hf_cache
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: FORCE_QWENVL_VIDEO_READER
+              value: decord
+          resources:
+            requests:
+              cpu: "1"
+              memory: "16Gi"
+              ephemeral-storage: "4Gi"
+              nvidia.com/a100: "1"
+            limits:
+              cpu: "1.2"
+              memory: "19Gi"
+              ephemeral-storage: "6Gi"
+              nvidia.com/a100: "1"
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /code
+            - name: conda-storage
+              mountPath: /home/jovyan
+            - name: data-storage
+              mountPath: /data
+            - name: dshm
+              mountPath: /dev/shm
+      initContainers:
+        - name: init-clone-repo
+          image: alpine/git
+          resources:
+            requests: {cpu: "1", memory: "2Gi", ephemeral-storage: "1Gi"}
+            limits: {cpu: "1", memory: "2Gi", ephemeral-storage: "1200Mi"}
+          args:
+            - clone
+            - --single-branch
+            - https://github.com/Claimentine/Jepa_to_vlm_injection.git
+            - /opt/repo/Jepa_to_vlm_injection
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /opt/repo
+      volumes:
+        - name: git-repo-code
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+        - name: conda-storage
+          persistentVolumeClaim:
+            claimName: ruixin-conda-vol
+        - name: data-storage
+          persistentVolumeClaim:
+            claimName: jepa-vlm-injection-data-vol
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      restartPolicy: Never
+
+# Apply with:
+#   kubectl apply -f job-218-eval-b2-clean-step2750.yaml -n williamli-scvl
