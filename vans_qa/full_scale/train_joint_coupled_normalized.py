@@ -414,6 +414,11 @@ def main():
                          "val and test splits (capped by --max_val_items / --max_test_items), write "
                          "eval_step_<N>.json into --out_dir and exit without training")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--train_order_seed", type=int, default=None,
+                    help="seed for the training item order and the training A/B option order only (default: "
+                         "--seed). Use this for repeat runs: changing --seed would also change which reverse "
+                         "val/test items are scored and the validation option order, so the numbers would "
+                         "not be comparable with earlier runs")
     ap.add_argument("--out_dir", default=os.path.join(fwd.BASE, "raw_data/joint_coupled_normalized_runs"))
     ap.add_argument("--resume_from", default=None,
                      help="path to a step_*.pt checkpoint to resume weights from (injector_state/"
@@ -756,8 +761,9 @@ def main():
     # Random(seed + VAL_SEED_OFFSET), so all validations score the same prompts.
     # Before the split one shared rng did all three: option orders and validations
     # consumed it between epoch shuffles.
-    data_rng = random.Random(args.seed)
-    option_rng = random.Random(args.seed * 1000 + 1 + rank)
+    train_seed = args.seed if args.train_order_seed is None else args.train_order_seed
+    data_rng = random.Random(train_seed)
+    option_rng = random.Random(train_seed * 1000 + 1 + rank)
     step = resume_step
     n_fwd_skipped = 0
     n_rev_skipped = 0
@@ -776,7 +782,7 @@ def main():
     # takes a disjoint [rank::world_size] slice, truncated to a common
     # length -- guarantees identical step counts across ranks (required so
     # every rank calls sync_gradients the same number of times).
-    split_shuffle_rng = random.Random(args.seed)
+    split_shuffle_rng = random.Random(train_seed)
     split_shuffle_rng.shuffle(fwd_train)
     split_shuffle_rng.shuffle(rev_train)
     my_fwd_train = fwd_train[rank::world_size]
@@ -791,6 +797,7 @@ def main():
     if opt_steps_per_epoch < 1:
         raise RuntimeError(f"--grad_accum_steps {args.grad_accum_steps} exceeds n_steps_per_epoch={n_steps_per_epoch}")
     if is_main:
+        print(f"[INFO] seed={args.seed} train_order_seed={train_seed}", flush=True)
         print(f"[INFO] n_steps_per_epoch={n_steps_per_epoch} per rank "
               f"(total forward={len(fwd_train)} reverse={len(rev_train)}); "
               f"grad_accum_steps={args.grad_accum_steps} -> {opt_steps_per_epoch} optimizer steps/epoch", flush=True)
