@@ -64,7 +64,8 @@ def find_vlm_npz(clip_path):
 def load_vjepa_in_feats(clip_path):
     name = safe_name(clip_path)
     p = os.path.join(VJEPA_CACHE, f"{name}.npz")
-    d = np.load(p)
+    from common.file_timeout import np_load_with_timeout
+    d = np_load_with_timeout(p)
     return d["feats"].astype(np.float32)
 
 

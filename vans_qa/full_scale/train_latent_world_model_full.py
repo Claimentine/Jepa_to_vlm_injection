@@ -127,7 +127,9 @@ def list_cached_pids(cache_dir):
 
 
 def load_pair(cache_dir, pid, device):
-    d = np.load(os.path.join(cache_dir, f"{pid}.npz"))
+    from common.file_timeout import np_load_with_timeout
+
+    d = np_load_with_timeout(os.path.join(cache_dir, f"{pid}.npz"))
     in_feats = torch.from_numpy(d["vjepa_input_feats"].astype(np.float32)).unsqueeze(0).to(device)   # (1,16,256,1024)
     out_feats = torch.from_numpy(d["vjepa_target_feats"].astype(np.float32)).unsqueeze(0).to(device)  # (1,16,256,1024)
     extras = {
@@ -216,7 +218,9 @@ def prepare_pair_live(cache_dir, pid):
     from cache_train.rebuild_causal_cache import NUM_PAST_FRAMES
     from common.live_vlm_guidance import decode_clip_with_timeout, decode_frames_at_timestamps
 
-    d = np.load(os.path.join(cache_dir, f"{pid}.npz"))
+    from common.file_timeout import np_load_with_timeout
+
+    d = np_load_with_timeout(os.path.join(cache_dir, f"{pid}.npz"))
     feats = {"in_feats": d["vjepa_input_feats"].astype(np.float32),
              "out_feats": d["vjepa_target_feats"].astype(np.float32)}
 
