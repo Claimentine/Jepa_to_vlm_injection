@@ -199,17 +199,25 @@ def load_pair_live(cache_dir, pid, device, qwen_model, qwen_processor, qwen_save
     from common.live_vlm_guidance import infer_qwen_teacher_forced_live
 
     p = prepare_pair_live(cache_dir, pid) if prepared is None else prepared
+    # p["answer_mode"] (set by the caller from --rev_caption_mode): see infer_qwen_teacher_forced_live
+    answer_mode = p.get("answer_mode", "text")
     in_feats = torch.from_numpy(p["in_feats"]).unsqueeze(0).to(device)
     out_feats = torch.from_numpy(p["out_feats"]).unsqueeze(0).to(device)
     if "vlm_old" in p:
+        # frozen fallback: its vlm_new was computed from the TRUE caption
+        if answer_mode in ("distractor", "generate"):
+            raise RuntimeError(f"answer_mode={answer_mode} needs the past clip, which is not on disk")
         extras = {"vlm_old": torch.from_numpy(p["vlm_old"]).to(device),
-                  "vlm_new": torch.from_numpy(p["vlm_new"]).to(device)}
+                  "vlm_new": None if answer_mode == "none" else torch.from_numpy(p["vlm_new"]).to(device)}
         return in_feats, out_feats, extras
     vlm_old, vlm_new = infer_qwen_teacher_forced_live(
         qwen_args, qwen_model, qwen_processor, qwen_saved, device,
         p["past_frames"], p["past_times"], p["in_fps"], p["question"], p["correct_caption"],
+        answer_mode="text" if answer_mode == "distractor" else answer_mode,
+        gen_max_new_tokens=p.get("gen_max_new_tokens", 32),
     )
-    return in_feats, out_feats, {"vlm_old": vlm_old.float(), "vlm_new": vlm_new.float()}
+    return in_feats, out_feats, {"vlm_old": vlm_old.float(),
+                                 "vlm_new": None if answer_mode == "none" else vlm_new.float()}
 
 
 def prepare_pair_live(cache_dir, pid):

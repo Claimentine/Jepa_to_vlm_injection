@@ -118,13 +118,24 @@ def decode_frames_at_timestamps(video_path, target_times_seconds):
     return pool.result(task, DECODE_TIMEOUT_S, video_path)
 
 
+# A few (pid-free) texts the VLM wrote itself in answer_mode="generate", for the log.
+GENERATED_SAMPLES = []
+
+
 def infer_qwen_teacher_forced_live(args, model, processor, saved, device, past_frames, past_times, in_fps,
-                                    question, correct_caption):
+                                    question, correct_caption, answer_mode="text", gen_max_new_tokens=32):
     """Same as extract_vlm_guidance_paired.py's infer_qwen_teacher_forced,
     EXCEPT the forward call is NOT wrapped in torch.inference_mode() -- the
     whole point here is a gradient-carrying pass through model's own (LoRA-
     wrapped) trainable parameters. Caller must NOT wrap this in torch.no_grad()
-    either when training (do that only for a true eval pass)."""
+    either when training (do that only for a true eval pass).
+
+    answer_mode (what follows the prompt; vlm_new = its hidden states):
+      "text"     correct_caption, teacher-forced (training and the original eval)
+      "none"     nothing: vlm_new has 0 tokens, so only the past clip + question guide
+      "generate" the VLM's own greedy continuation of the prompt (up to
+                 gen_max_new_tokens), i.e. what it would say without being told
+    vlm_old (the prompt's states) is the same in every mode: the model is causal."""
     from PIL import Image
     from qwen_vl_utils import process_vision_info
     from cache_train.rebuild_causal_cache import _effective_sample_fps
@@ -173,9 +184,21 @@ def infer_qwen_teacher_forced_live(args, model, processor, saved, device, past_f
     prompt_inputs = processor(**processor_kwargs)
     prefix_len = prompt_inputs["input_ids"].shape[1]
 
-    answer_ids = processor.tokenizer(
-        f" {correct_caption}", add_special_tokens=False, return_tensors="pt",
-    )["input_ids"]
+    if answer_mode == "text":
+        answer_ids = processor.tokenizer(
+            f" {correct_caption}", add_special_tokens=False, return_tensors="pt",
+        )["input_ids"]
+    elif answer_mode == "none":
+        answer_ids = prompt_inputs["input_ids"][:, :0]
+    elif answer_mode == "generate":
+        gen_inputs = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in prompt_inputs.items()}
+        with torch.no_grad():
+            out_ids = model.generate(**gen_inputs, max_new_tokens=gen_max_new_tokens, do_sample=False)
+        answer_ids = out_ids[:, prefix_len:].cpu()
+        if len(GENERATED_SAMPLES) < 8:
+            GENERATED_SAMPLES.append(processor.tokenizer.decode(answer_ids[0]))
+    else:
+        raise ValueError(f"unknown answer_mode {answer_mode!r}")
     full_ids = torch.cat([prompt_inputs["input_ids"], answer_ids], dim=1)
     full_mask = torch.cat([prompt_inputs["attention_mask"], torch.ones_like(answer_ids)], dim=1)
 

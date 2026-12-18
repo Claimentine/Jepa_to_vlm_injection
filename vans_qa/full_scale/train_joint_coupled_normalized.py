@@ -183,6 +183,41 @@ def _buckets(tensors):
     return out
 
 
+def build_rev_distractors(pids, fwd_split, cache_dir, seed):
+    """pid -> a caption that is NOT this pair's future: the forward split's hard
+    distractor for the same pid (another step of the same video) when the pid is
+    a forward item, else the caption of another listed pair from the same video,
+    else of a random other listed pair."""
+    from common.file_timeout import np_load_with_timeout
+
+    hard = {it["pid"]: it["distractor_caption"] for part in fwd_split.values() for it in part
+            if it.get("difficulty") == "hard"}
+    caption = {}
+    for pid in pids:
+        caption[pid] = str(np_load_with_timeout(os.path.join(cache_dir, f"{pid}.npz"))["correct_caption"])
+    by_video = collections.defaultdict(list)
+    for pid in pids:
+        by_video[pid.rsplit("__", 1)[0]].append(pid)
+    rng = random.Random(seed)
+    out, src = {}, collections.Counter()
+    for pid in pids:
+        own = caption[pid].strip()
+        if pid in hard and hard[pid].strip() != own:
+            out[pid] = hard[pid]
+            src["forward_hard"] += 1
+            continue
+        same = [caption[q] for q in by_video[pid.rsplit("__", 1)[0]] if caption[q].strip() != own]
+        if same:
+            out[pid] = same[0]
+            src["same_video"] += 1
+            continue
+        others = [caption[q] for q in pids if caption[q].strip() != own]
+        out[pid] = rng.choice(others)
+        src["other_video"] += 1
+    print(f"[INFO] reverse distractor captions: {dict(src)}", flush=True)
+    return out
+
+
 def broadcast_params(params):
     """Every rank starts from rank 0's weights. The VLM LoRA's A matrices are
     Kaiming-initialised with no shared seed, so without this each rank would
@@ -413,6 +448,17 @@ def main():
                     help="load --resume_from, score it on the forward val and test splits and the reverse "
                          "val and test splits (capped by --max_val_items / --max_test_items), write "
                          "eval_step_<N>.json into --out_dir and exit without training")
+    ap.add_argument("--rev_caption_mode", default="true", choices=["true", "distractor", "none", "generate"],
+                    help="reverse direction: what the VLM is given after the past clip and the question, in "
+                         "training AND in every evaluation of this run. true = the real future caption (the "
+                         "original setup; not available in a real deployment); none = nothing, so only the "
+                         "past clip and question guide the predictor. Evaluation only (--eval_only): "
+                         "distractor = the caption of a different step of the same video (the forward "
+                         "split's hard distractor); generate = the VLM's own greedy continuation "
+                         "(--rev_gen_max_new_tokens tokens). Needs --live_vlm unless true.")
+    ap.add_argument("--rev_gen_max_new_tokens", type=int, default=32)
+    ap.add_argument("--eval_skip_forward", action="store_true",
+                    help="--eval_only: score only the reverse direction (e.g. for a --rev_caption_mode run)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--train_order_seed", type=int, default=None,
                     help="seed for the training item order and the training A/B option order only (default: "
@@ -535,20 +581,37 @@ def main():
         from common.live_vlm_guidance import register_decoder_hooks_on_model
         qwen_guidance_saved, _layers_path = register_decoder_hooks_on_model(model, args.qwen_guidance_layers)
 
+    rev_mode = args.rev_caption_mode
+    if rev_mode != "true" and not args.live_vlm:
+        ap.error("--rev_caption_mode other than true needs --live_vlm")
+    if rev_mode in ("distractor", "generate") and not args.eval_only:
+        ap.error(f"--rev_caption_mode {rev_mode} is for --eval_only; train with true or none")
+    rev_distractor_of = {}  # filled by --eval_only before a distractor-mode evaluation
+
+    def prepare_rev_live(pid):
+        p = rev.prepare_pair_live(args.cache_dir, pid)
+        if rev_mode != "true":
+            p["answer_mode"] = rev_mode
+            p["gen_max_new_tokens"] = args.rev_gen_max_new_tokens
+            if rev_mode == "distractor":
+                p["correct_caption"] = rev_distractor_of[pid]
+        return p
+
     def get_rev_pair(pid, prepared=None):
         # rev.evaluate (used for both periodic val and the final test
         # eval below) takes this callable instead of a bare cache_dir, so
         # it transparently reuses whichever of the two paths --live_vlm
         # selects, matching the per-step training loop's own dispatch.
         if args.live_vlm:
+            # without `prepared` (a retry) rebuild it the same way, so the caption mode holds
             return rev.load_pair_live(
                 args.cache_dir, pid, device, model, processor, qwen_guidance_saved, qwen_guidance_args,
-                prepared=prepared,
+                prepared=prepare_rev_live(pid) if prepared is None else prepared,
             )
         return rev.load_pair(args.cache_dir, pid, device)
 
     # the part of get_rev_pair that background threads can do ahead of time
-    prepare_rev = (lambda pid: rev.prepare_pair_live(args.cache_dir, pid)) if args.live_vlm else None
+    prepare_rev = prepare_rev_live if args.live_vlm else None
 
     def prepare_train_pair(job):
         """Disk reads and video decodes of one (forward, reverse) training pair.
@@ -721,21 +784,31 @@ def main():
         if args.max_test_items:
             fwd_test = fwd_test[: args.max_test_items]
         rev_test_eval = rev_test[: args.max_test_items] if args.max_test_items else rev_test
-        results = {"checkpoint": args.resume_from, "step": resume_step}
+        mode = rev_mode
+        if mode == "distractor":
+            rev_distractor_of.update(build_rev_distractors(rev_val + rev_test_eval, fwd_split, args.cache_dir, args.seed))
+        eval_prepare, eval_get_pair = prepare_rev, get_rev_pair
+        results = {"checkpoint": args.resume_from, "step": resume_step, "rev_caption_mode": mode,
+                   "no_jepa_injection": args.no_jepa_injection}
         for name, fwd_items, rev_items in (("val", fwd_val, rev_val), ("test", fwd_test, rev_test_eval)):
             t0 = time.time()
-            # same option-order seed as the periodic validation, so val reproduces its number
-            tally = fwd.AccTally.merge(sharded_eval(lambda: fwd.evaluate_logprob(
-                model, processor, hook, injector, fwd_items, "cross_attn", n_tokens, placeholder_id, device,
-                random.Random(args.seed + VAL_SEED_OFFSET),
-                symmetric=args.symmetric_options, shard=(rank, world_size),
-            ).items, world_size))
+            tally = None
+            if not args.eval_skip_forward:
+                # same option-order seed as the periodic validation, so val reproduces its number
+                tally = fwd.AccTally.merge(sharded_eval(lambda: fwd.evaluate_logprob(
+                    model, processor, hook, injector, fwd_items, "cross_attn", n_tokens, placeholder_id, device,
+                    random.Random(args.seed + VAL_SEED_OFFSET),
+                    symmetric=args.symmetric_options, shard=(rank, world_size),
+                ).items, world_size))
+            hook.clear()  # the reverse direction never runs with a JEPA condition set
             rev_metrics, n_rev = merge_rev_metrics(sharded_eval(
-                lambda: rev.evaluate(predictor, get_rev_pair, rev_items[rank::world_size], "crossattn", device,
-                                     prepare=prepare_rev),
+                lambda: rev.evaluate(predictor, eval_get_pair, rev_items[rank::world_size], "crossattn", device,
+                                     prepare=eval_prepare),
                 world_size))
-            results[name] = {"n_fwd_listed": len(fwd_items), "n_fwd": tally.n_total, "fwd_acc": tally.acc,
-                             "fwd_acc_by_difficulty": tally.acc_by_difficulty,
+            results[name] = {"n_fwd_listed": len(fwd_items),
+                             "n_fwd": tally.n_total if tally else None, "fwd_acc": tally.acc if tally else None,
+                             "fwd_acc_by_difficulty": tally.acc_by_difficulty if tally else None,
+                             "n_rev_listed": len(rev_items),
                              "n_rev": n_rev, "rev_mse": rev_metrics["pred_loss"],
                              "rev_latent_dist": rev_metrics["pred_latent_dist"],
                              "rev_cosine_dist": rev_metrics["pred_latent_cosine_distance"],
@@ -743,7 +816,13 @@ def main():
             if is_main:
                 print(f"[EVAL] {name}: {json.dumps(results[name])}", flush=True)
         if is_main:
-            with open(os.path.join(run_dir, f"eval_step_{resume_step}.json"), "w") as f:
+            if mode == "generate":
+                from common.live_vlm_guidance import GENERATED_SAMPLES
+                results["generated_samples"] = GENERATED_SAMPLES
+                for s in GENERATED_SAMPLES:
+                    print(f"[GENERATED] {s!r}", flush=True)
+            suffix = "" if mode == "true" and not args.eval_skip_forward else f"_rev-{mode}"
+            with open(os.path.join(run_dir, f"eval_step_{resume_step}{suffix}.json"), "w") as f:
                 json.dump(results, f, indent=2)
             print(f"[EVAL_DONE] {json.dumps(results)}", flush=True)
         if is_ddp():
@@ -1143,7 +1222,7 @@ def main():
             if is_main and args.save_every_steps and step % args.save_every_steps == 0:
                 ckpt_step = {
                     "step": step, "injection_mode": args.injection_mode, "layer_strategy": args.layer_strategy,
-                    "no_jepa_injection": args.no_jepa_injection,
+                    "no_jepa_injection": args.no_jepa_injection, "rev_caption_mode": args.rev_caption_mode,
                     "injector_state": injector.state_dict(),
                     "predictor_state": predictor.state_dict(), "bridge_state": bridge.state_dict(),
                 }
@@ -1188,7 +1267,7 @@ def main():
                     best_fwd_val_acc = fwd_val_tally.acc
                     ckpt_fwd = {"step": step, "val_acc": fwd_val_tally.acc,
                                 "injection_mode": args.injection_mode, "layer_strategy": args.layer_strategy,
-                                "no_jepa_injection": args.no_jepa_injection,
+                                "no_jepa_injection": args.no_jepa_injection, "rev_caption_mode": args.rev_caption_mode,
                                 "injector_state": injector.state_dict(), "bridge_state": bridge.state_dict()}
                     if args.lora_vlm:
                         ckpt_fwd["vlm_lora_state"] = lora_state_dict(model)

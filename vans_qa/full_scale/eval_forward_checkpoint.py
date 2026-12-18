@@ -181,7 +181,13 @@ def load_checkpoint_into_fresh_injector(checkpoint_path, model, hidden_size, def
               "reset VLM LoRA to no-op", flush=True)
     print(f"[INFO] loaded {checkpoint_path} (step={ckpt.get('step')}, "
           f"checkpoint's own val_acc={ckpt.get('val_acc')})", flush=True)
-    return injector
+    # trained with --no_jepa_injection: scored, as in its own training and
+    # validation, with the injection hooks unregistered (LoRA still applied)
+    no_injection = bool(ckpt.get("no_jepa_injection", False))
+    if no_injection:
+        print(f"[INFO] {checkpoint_path}: trained with --no_jepa_injection -- evaluating without "
+              "the injection hooks", flush=True)
+    return injector, no_injection
 
 
 def main():
@@ -214,6 +220,9 @@ def main():
                      help="applies to every --qa_split in this run")
     ap.add_argument("--layer_strategy", default="middle4", choices=["middle4", "last4", "uniform4", "all"])
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--option_seed_offset", type=int, default=0,
+                    help="the A/B option order comes from Random(seed + this); 7919 reproduces "
+                         "train_joint_coupled_normalized.py's own validation prompts")
     ap.add_argument("--out_path", action="append", default=None,
                      help="repeatable, one per --qa_split IN THE SAME ORDER -- pass this flag the "
                           "same number of times as --qa_split, or omit entirely")
@@ -315,21 +324,24 @@ def main():
             if checkpoint_path == NONE_SENTINEL:
                 if args.lora_vlm:
                     reset_lora_to_noop(model)
-                rng = random.Random(args.seed)
+                rng = random.Random(args.seed + args.option_seed_offset)
                 tally = evaluate_logprob_none(
                     model, processor, items, device, rng,
                     precompute_cache_dir=cache_dir, symmetric=args.symmetric_options,
                 )
             else:
-                injector = load_checkpoint_into_fresh_injector(checkpoint_path, model, hidden_size, args.layer_strategy, args.seed, device)
+                injector, no_injection = load_checkpoint_into_fresh_injector(
+                    checkpoint_path, model, hidden_size, args.layer_strategy, args.seed, device)
                 # A fresh hook per checkpoint (its pre_hook closures bake in this
                 # specific injector's own trained weights via self.injector.apply) --
                 # must remove() it before the next checkpoint's hook is created, or
                 # the old one's forward-pre-hooks stay registered on the same frozen
                 # decoder layers and stack on top of the new one.
                 hook = DecoderLayerInjectionHook(model, injector)
+                if no_injection:
+                    hook.remove()  # same as the trainer: the condition is still set, but nothing reads it
                 try:
-                    rng = random.Random(args.seed)
+                    rng = random.Random(args.seed + args.option_seed_offset)
                     tally = fwd.evaluate_logprob(
                         model, processor, hook, injector, items, "cross_attn", n_tokens, placeholder_id, device, rng,
                         precompute_cache_dir=cache_dir, symmetric=args.symmetric_options,
@@ -340,6 +352,7 @@ def main():
             results[label] = {
                 "checkpoint": checkpoint_path, "split_part": args.split_part,
                 "symmetric_options": args.symmetric_options,
+                "no_jepa_injection": checkpoint_path != NONE_SENTINEL and no_injection,
                 "n_total": tally.n_total, "acc": tally.acc,
                 "acc_by_difficulty": tally.acc_by_difficulty,
                 "items": [{"pid": p, "difficulty": d, "correct": c} for p, d, c in tally.items],

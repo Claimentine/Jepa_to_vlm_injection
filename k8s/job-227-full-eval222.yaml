@@ -1,0 +1,169 @@
+# Step 227: full evaluation of job-222 (B2, training order 43), its best forward val step: step_2750.pt.
+# Reverse: val 500 + all 1420 test pairs, once per caption the VLM is given (true future
+# caption as in training / none / another step's caption / its own generated text), since a
+# real deployment has no future caption. Forward: v4 val 500 (must reproduce the training log),
+# the FULL v4 test split, and the out-of-domain sets. Per-item results go to full_eval_step*/.
+# Note: some YouCook2 and CrossTask test videos are also VANS training videos; score those
+# sets with and without them from the per-item results.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ruixin-v4-fulleval222
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: topology.kubernetes.io/region
+                    operator: In
+                    values:
+                      - us-west
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values:
+                      - NVIDIA-A100-SXM4-80GB
+                      - NVIDIA-A100-80GB-PCIe
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values:
+                      - node-2-3.sdsc.optiputer.net
+                      - node-2-4.sdsc.optiputer.net
+      containers:
+        - name: eval
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command:
+            - "bash"
+          args:
+            - "-c"
+            - |
+              set -uo pipefail
+              PY=/home/jovyan/conda-envs/qwen3vl/bin/python
+              REPO=/code/Jepa_to_vlm_injection
+              RUNS=/data/raw_data/v4_b2_clean_order43_runs
+              CKPT="$RUNS/step_2750.pt"
+              OUT="$RUNS/full_eval_step2750"
+              cd "$REPO"
+              test -x "$PY" || { echo "no python env on this conda volume"; exit 3; }
+              mkdir -p "$OUT" /data/vans_work
+              ln -sfn /data/hf_data/vans_injection_backup /data/vans_work/clips
+              ln -sfn /data/hf_data/vans_injection_backup /data/vans_work/vjepa_cache_full
+              echo "node: $NODE_NAME  checkpoint: $CKPT"
+              nvidia-smi --query-gpu=index,name,memory.total --format=csv
+              step() { echo "=== $1 ($(date -u +%H:%M)) ==="; }
+
+              # 1. reverse direction with each kind of caption (val 500 + all 1420 test pairs)
+              for MODE in true none distractor generate; do
+                step "reverse caption=$MODE"
+                VANS_WORK_ROOT=/data/vans_work "$PY" vans_qa/full_scale/train_joint_coupled_normalized.py \
+                  --qa_split /data/raw_data/qa_split_temporal_v4.json \
+                  --cache_dir /data/vans_work/rev_cache_merged_v4 \
+                  --rev_qa_split /data/raw_data/qa_split_reverse_merged_v4.json \
+                  --disable_norm --cycle_loss_weight 0 --bridge_hidden_dim 2048 --live_vlm --symmetric_options \
+                  --lora_vlm --lora_vlm_r 32 --lora_vlm_alpha 64 \
+                  --lr 1e-5 --vlm_lr 2.5e-5 --lr_schedule two_stage --stage2_start_step 1000 \
+                  --resume_from "$CKPT" --eval_only --eval_skip_forward --rev_caption_mode $MODE \
+                  --max_val_items 500 --max_test_items 0 \
+                  --out_dir "$OUT" > "$OUT/rev_$MODE.log" 2>&1 || echo "STEP_FAILED reverse $MODE"
+                grep -E "^\[EVAL|^\[GENERATED|distractor captions" "$OUT/rev_$MODE.log" || true
+              done
+
+              # 2. forward QA: v4 val (first 500, same prompts as training's validation: a check
+              #    that this evaluator reproduces the logged number), then the FULL v4 test split
+              fwd_eval() {  # name split part work_root [extra args]
+                step "forward $1"
+                VANS_WORK_ROOT=$4 "$PY" vans_qa/full_scale/eval_forward_checkpoint.py \
+                  --checkpoint "eval222=$CKPT" --lora_vlm --lora_vlm_r 32 --lora_vlm_alpha 64 \
+                  --symmetric_options --resume --qa_split "$2" --split_part "$3" \
+                  --out_path "$OUT/fwd_$1.json" "${@:5}" > "$OUT/fwd_$1.log" 2>&1 || echo "STEP_FAILED forward $1"
+                grep -E "^\[RESULT|usable items" "$OUT/fwd_$1.log" || true
+              }
+              fwd_eval v4_val500 /data/raw_data/qa_split_temporal_v4.json val /data/vans_work --limit 500 --option_seed_offset 7919
+              fwd_eval v4_test /data/raw_data/qa_split_temporal_v4.json test /data/vans_work
+
+              # 3. out-of-domain test sets
+              fwd_eval ego4d_goalstep /data/raw_data/qa_split_ego4d.json test /data/vans_work_ego4d_qa
+              fwd_eval youcook2 /data/raw_data/qa_split_youcook2.json test /data/vans_work_youcook
+              fwd_eval youcook2_temporal /data/raw_data/qa_split_youcook2_temporal.json test /data/vans_work_youcook
+              fwd_eval crosstask /data/raw_data/qa_split_crosstask.json test /data/vans_work_crosstask
+              fwd_eval tempcompass /data/raw_data/qa_split_tempcompass.json test /data/vans_work_tempcompass
+              fwd_eval mvbench /data/raw_data/qa_split_mvbench.json test /data/vans_work_mvbench
+              echo "SCRIPT_DONE"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: VANS_ROOT
+              value: /data
+            - name: VANS_WORK_ROOT
+              value: /data/vans_work
+            - name: THINKJEPA_ROOT
+              value: /home/jovyan/ThinkJEPA
+            - name: HF_HOME
+              value: /data/hf_cache
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: FORCE_QWENVL_VIDEO_READER
+              value: decord
+          resources:
+            requests:
+              cpu: "2"
+              memory: "16Gi"
+              ephemeral-storage: "4Gi"
+              nvidia.com/a100: "1"
+            limits:
+              cpu: "2.4"
+              memory: "19Gi"
+              ephemeral-storage: "6Gi"
+              nvidia.com/a100: "1"
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /code
+            - name: conda-storage
+              mountPath: /home/jovyan
+            - name: data-storage
+              mountPath: /data
+            - name: dshm
+              mountPath: /dev/shm
+      initContainers:
+        - name: init-clone-repo
+          image: alpine/git
+          resources:
+            requests: {cpu: "1", memory: "2Gi", ephemeral-storage: "1Gi"}
+            limits: {cpu: "1", memory: "2Gi", ephemeral-storage: "1200Mi"}
+          args:
+            - clone
+            - --single-branch
+            - https://github.com/Claimentine/Jepa_to_vlm_injection.git
+            - /opt/repo/Jepa_to_vlm_injection
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /opt/repo
+      volumes:
+        - name: git-repo-code
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+        - name: conda-storage
+          persistentVolumeClaim:
+            claimName: ruixin-conda-vol-youcook
+        - name: data-storage
+          persistentVolumeClaim:
+            claimName: jepa-vlm-injection-data-vol
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      restartPolicy: Never
+
+# Apply with:
+#   kubectl apply -f job-227-full-eval222.yaml -n williamli-scvl

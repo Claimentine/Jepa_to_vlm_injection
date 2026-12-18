@@ -20,7 +20,7 @@ TRAIN clip from a forward val/test video leaks that video (and answer) into
 forward evaluation, and vice versa. With this flag a base pair whose video is
 in the forward split's val/test lands in reverse val/test, and every other
 base pair (forward-train videos, or videos the forward split never uses)
-lands in train. The video id is the pid before "__" (VANS/COIN clip pids).
+lands in train. The video id is the pid before the last "__" (VANS/COIN clip pids).
 """
 import argparse
 import collections
@@ -51,7 +51,8 @@ def main():
     src = {}  # pid -> npz path
     stats = collections.Counter()
 
-    video_of = lambda pid: pid.split("__")[0]  # noqa: E731
+    # the clip index follows the LAST "__": some YouTube ids contain "__" themselves (in__Tn1ufR8__432)
+    video_of = lambda pid: pid.rsplit("__", 1)[0]  # noqa: E731
     fwd_part = {}
     if args.forward_split:
         for part, rows in json.load(open(args.forward_split)).items():
