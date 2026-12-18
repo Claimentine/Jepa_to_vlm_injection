@@ -457,6 +457,19 @@ def main():
                          "split's hard distractor); generate = the VLM's own greedy continuation "
                          "(--rev_gen_max_new_tokens tokens). Needs --live_vlm unless true.")
     ap.add_argument("--rev_gen_max_new_tokens", type=int, default=32)
+    ap.add_argument("--guidance_gate_init", type=float, default=None,
+                    help="set the reverse predictor's per-layer guidance gate (tanh(guidance_layer_scale), "
+                         "which scales every VLM-guidance contribution) to this value after loading weights. "
+                         "It starts at 0, and at --lr 1e-5 an Adam step moves it ~1e-5, so in 3000 steps it "
+                         "stayed below 0.004: the predictor ignored the VLM (true caption vs none gave the "
+                         "same MSE to 4 decimals).")
+    ap.add_argument("--guidance_gate_lr", type=float, default=None,
+                    help="own AdamW group (and lr) for that gate, so it can grow if the guidance helps; "
+                         "follows the injector/predictor/bridge schedule")
+    ap.add_argument("--clip_per_module", action="store_true",
+                    help="clip the injector, predictor and bridge gradients separately (each to "
+                         "--grad_clip_norm) instead of as one group: with the injection on, the injector's "
+                         "gradient (norm 20-50) shrank the predictor's updates to a few percent")
     ap.add_argument("--eval_skip_forward", action="store_true",
                     help="--eval_only: score only the reverse direction (e.g. for a --rev_caption_mode run)")
     ap.add_argument("--seed", type=int, default=42)
@@ -724,11 +737,24 @@ def main():
             print(f"[INFO] --lora_predictor: wrapped {len(predictor_wrapped)} layers: "
                   f"trainable={n_trainable:,}/{n_total:,}", flush=True)
 
+    gate = getattr(predictor, "guidance_layer_scale", None)
+    if args.guidance_gate_init is not None:
+        if gate is None:
+            ap.error("--guidance_gate_init: this predictor has no guidance_layer_scale")
+        with torch.no_grad():
+            gate.fill_(math.atanh(args.guidance_gate_init))
+        if is_main:
+            print(f"[INFO] guidance gate set to tanh^-1({args.guidance_gate_init}) on all "
+                  f"{gate.numel()} predictor layers", flush=True)
     scratch_params = (
         [p for p in injector.parameters() if p.requires_grad]
         + [p for p in predictor.parameters() if p.requires_grad]
         + [p for p in bridge.parameters() if p.requires_grad]
     )
+    # one list per module, for --clip_per_module
+    module_params = {"injector": [p for p in injector.parameters() if p.requires_grad],
+                     "predictor": [p for p in predictor.parameters() if p.requires_grad],
+                     "bridge": [p for p in bridge.parameters() if p.requires_grad]}
     all_params = scratch_params + vlm_lora_params
     # Two AdamW param groups, not one: scratch_params (injector/predictor/
     # bridge) are freshly-initialized and need --lr's full step size to learn
@@ -736,18 +762,28 @@ def main():
     # and defaults to the SAME --lr only if --vlm_lr is left unset (preserves
     # job-155/job-160's exact old behavior when --vlm_lr isn't passed).
     vlm_lr = args.vlm_lr if args.vlm_lr is not None else args.lr
-    opt_param_groups = [{"params": scratch_params, "lr": args.lr}]
+    gate_own_group = args.guidance_gate_lr is not None
+    if gate_own_group and gate is None:
+        ap.error("--guidance_gate_lr: this predictor has no guidance_layer_scale")
+    opt_param_groups = [{"params": [p for p in scratch_params if not (gate_own_group and p is gate)],
+                         "lr": args.lr}]
     if vlm_lora_params:
         # An AdamW param_group with an empty "params" list raises ValueError
         # -- only add this group when --lora_vlm actually produced params.
         opt_param_groups.append({"params": vlm_lora_params, "lr": vlm_lr})
+    if gate_own_group:
+        opt_param_groups.append({"params": [gate], "lr": args.guidance_gate_lr})
     opt = torch.optim.AdamW(opt_param_groups)
     if args.resume_from:
         opt_path = os.path.join(os.path.dirname(args.resume_from), "optimizer_last.pt")
         saved = torch.load(opt_path, map_location="cpu", weights_only=False) if os.path.exists(opt_path) else {}
         if saved.get("step") == resume_step and saved.get("shapes") == [tuple(p.shape) for p in all_params]:
-            # moments only: the learning rates come from this run's flags and schedule
-            opt.load_state_dict({**opt.state_dict(), "state": saved["state"]})
+            # moments only: the learning rates come from this run's flags and schedule.
+            # The file indexes the moments in all_params order; the groups above may
+            # order the parameters differently (the gate's own group goes last).
+            new_index = {id(p): i for i, p in enumerate(p for g in opt.param_groups for p in g["params"])}
+            state = {new_index[id(p)]: saved["state"][i] for i, p in enumerate(all_params) if i in saved["state"]}
+            opt.load_state_dict({**opt.state_dict(), "state": state})
             if is_main:
                 print(f"[INFO] resumed AdamW state from {opt_path}", flush=True)
         elif is_main:
@@ -934,7 +970,8 @@ def main():
             progress = (done_steps - d0) / max(1, total_steps - d0)
             return 0.5 * (1.0 + math.cos(math.pi * min(max(progress, 0.0), 1.0)))
 
-        lambdas = [_scratch_lambda] + ([_vlm_lambda] if len(opt.param_groups) > 1 else [])
+        lambdas = ([_scratch_lambda] + ([_vlm_lambda] if vlm_lora_params else [])
+                   + ([_scratch_lambda] if gate_own_group else []))
         scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambdas)
         if is_main:
             print(f"[INFO] lr_schedule=two_stage: injector/predictor/bridge lr constant until step {s2}, "
@@ -1187,7 +1224,13 @@ def main():
                 # Per param group: one global norm let the VLM LoRA's large
                 # gradients (pre-clip norm 10-55 vs ~1-2) shrink the injector's
                 # updates to 2-10% (job-190, LoRA still at lr 0).
-                log_entry["grad_norm"] = torch.nn.utils.clip_grad_norm_(scratch_params, args.grad_clip_norm).item()
+                if args.clip_per_module:
+                    norms = {name: torch.nn.utils.clip_grad_norm_(ps, args.grad_clip_norm).item()
+                             for name, ps in module_params.items() if ps}
+                    log_entry["grad_norm"] = math.sqrt(sum(v * v for v in norms.values()))
+                    log_entry.update({f"grad_norm_{k}": v for k, v in norms.items()})
+                else:
+                    log_entry["grad_norm"] = torch.nn.utils.clip_grad_norm_(scratch_params, args.grad_clip_norm).item()
                 if vlm_lora_params:
                     log_entry["vlm_grad_norm"] = torch.nn.utils.clip_grad_norm_(
                         vlm_lora_params, args.grad_clip_norm).item()
@@ -1195,6 +1238,8 @@ def main():
             opt.zero_grad()
             if scheduler is not None:
                 scheduler.step()
+            if gate is not None:
+                log_entry["guidance_gate_absmean"] = torch.tanh(gate.detach()).abs().mean().item()
             step += 1
             if is_ddp() and args.ddp_check_every and step % args.ddp_check_every == 0:
                 fp = params_fingerprint(all_params)
