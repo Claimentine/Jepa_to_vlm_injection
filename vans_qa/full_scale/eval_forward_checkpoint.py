@@ -143,10 +143,12 @@ def load_checkpoint_into_fresh_injector(checkpoint_path, model, hidden_size, def
     layer_strategy = ckpt.get("layer_strategy", default_layer_strategy)
     layer_indices = select_layer_indices(len(resolve_decoder_layers(model)), layer_strategy)
     injector = LayerWiseJEPAInjector(
-        hidden_size=hidden_size, layer_indices=layer_indices, condition_mode="jepa",
+        hidden_size=hidden_size, layer_indices=layer_indices,
+        condition_mode=ckpt.get("injector_condition", "jepa"),  # random: the content-free control
         seed=seed, mode=injection_mode,
     ).to(device)
     print(f"[INFO] {checkpoint_path}: injection_mode={injection_mode} layer_strategy={layer_strategy} "
+          f"injector_condition={ckpt.get('injector_condition', 'jepa')} "
           f"({'from checkpoint' if 'injection_mode' in ckpt else 'default -- not recorded in this checkpoint'})",
           flush=True)
     if "bridge_state" in ckpt:
@@ -258,6 +260,9 @@ def main():
                           "run recover from a crash (node eviction, CUDA fault, etc.) without "
                           "re-evaluating checkpoints that already finished. Off by default so a "
                           "plain rerun with the same --out_path always re-evaluates everything.")
+    ap.add_argument("--disable_injection", action="store_true",
+                     help="score each checkpoint with its injection hooks removed (keeping its LoRA): "
+                          "measures what the trained injection adds on top of the LoRA-tuned VLM")
     args = ap.parse_args()
 
     checkpoints = []
@@ -338,6 +343,9 @@ def main():
                 # the old one's forward-pre-hooks stay registered on the same frozen
                 # decoder layers and stack on top of the new one.
                 hook = DecoderLayerInjectionHook(model, injector)
+                if args.disable_injection and not no_injection:
+                    print(f"[INFO] {label}: --disable_injection: injection hooks removed", flush=True)
+                    no_injection = True
                 if no_injection:
                     hook.remove()  # same as the trainer: the condition is still set, but nothing reads it
                 try:

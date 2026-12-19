@@ -466,6 +466,16 @@ def main():
     ap.add_argument("--guidance_gate_lr", type=float, default=None,
                     help="own AdamW group (and lr) for that gate, so it can grow if the guidance helps; "
                          "follows the injector/predictor/bridge schedule")
+    ap.add_argument("--injector_gate_init", type=float, default=None,
+                    help="set every forward injection gate (the scalar multiplying each injected layer's "
+                         "cross-attention update) to this value after loading weights. Zero-initialised, "
+                         "they stayed at ~0.003 for 3000 steps at --lr 1e-5, so the injection was nearly off.")
+    ap.add_argument("--injector_gate_lr", type=float, default=None,
+                    help="own AdamW group (and lr) for the injection gates; follows the "
+                         "injector/predictor/bridge schedule")
+    ap.add_argument("--injector_condition", default="jepa", choices=["jepa", "random"],
+                    help="random: the injector gets fixed-seed noise of the same shape instead of the "
+                         "V-JEPA features (content-free control with identical architecture)")
     ap.add_argument("--clip_per_module", action="store_true",
                     help="clip the injector, predictor and bridge gradients separately (each to "
                          "--grad_clip_norm) instead of as one group: with the injection on, the injector's "
@@ -659,9 +669,12 @@ def main():
 
     layer_indices = select_layer_indices(len(resolve_decoder_layers(model)), args.layer_strategy)
     injector = LayerWiseJEPAInjector(
-        hidden_size=hidden_size, layer_indices=layer_indices, condition_mode="jepa",
+        hidden_size=hidden_size, layer_indices=layer_indices, condition_mode=args.injector_condition,
         seed=args.seed, mode=args.injection_mode,
     ).to(device)
+    if args.injector_condition != "jepa" and is_main:
+        print(f"[INFO] --injector_condition {args.injector_condition}: the injector sees noise, "
+              "not the V-JEPA features (control)", flush=True)
     hook = DecoderLayerInjectionHook(model, injector)
     if args.no_jepa_injection:
         # hook.set() still stores a condition, but with no registered
@@ -746,6 +759,16 @@ def main():
         if is_main:
             print(f"[INFO] guidance gate set to tanh^-1({args.guidance_gate_init}) on all "
                   f"{gate.numel()} predictor layers", flush=True)
+    inj_gates = list(injector.gates.values())
+    if args.injector_gate_init is not None:
+        if args.no_jepa_injection:
+            ap.error("--injector_gate_init has no effect with --no_jepa_injection")
+        with torch.no_grad():
+            for g in inj_gates:
+                g.fill_(args.injector_gate_init)
+        if is_main:
+            print(f"[INFO] injection gates set to {args.injector_gate_init} on all "
+                  f"{len(inj_gates)} injected layers", flush=True)
     scratch_params = (
         [p for p in injector.parameters() if p.requires_grad]
         + [p for p in predictor.parameters() if p.requires_grad]
@@ -765,7 +788,9 @@ def main():
     gate_own_group = args.guidance_gate_lr is not None
     if gate_own_group and gate is None:
         ap.error("--guidance_gate_lr: this predictor has no guidance_layer_scale")
-    opt_param_groups = [{"params": [p for p in scratch_params if not (gate_own_group and p is gate)],
+    inj_gate_own_group = args.injector_gate_lr is not None
+    own_ids = ({id(gate)} if gate_own_group else set()) | ({id(g) for g in inj_gates} if inj_gate_own_group else set())
+    opt_param_groups = [{"params": [p for p in scratch_params if id(p) not in own_ids],
                          "lr": args.lr}]
     if vlm_lora_params:
         # An AdamW param_group with an empty "params" list raises ValueError
@@ -773,6 +798,8 @@ def main():
         opt_param_groups.append({"params": vlm_lora_params, "lr": vlm_lr})
     if gate_own_group:
         opt_param_groups.append({"params": [gate], "lr": args.guidance_gate_lr})
+    if inj_gate_own_group:
+        opt_param_groups.append({"params": inj_gates, "lr": args.injector_gate_lr})
     opt = torch.optim.AdamW(opt_param_groups)
     if args.resume_from:
         opt_path = os.path.join(os.path.dirname(args.resume_from), "optimizer_last.pt")
@@ -971,7 +998,8 @@ def main():
             return 0.5 * (1.0 + math.cos(math.pi * min(max(progress, 0.0), 1.0)))
 
         lambdas = ([_scratch_lambda] + ([_vlm_lambda] if vlm_lora_params else [])
-                   + ([_scratch_lambda] if gate_own_group else []))
+                   + ([_scratch_lambda] if gate_own_group else [])
+                   + ([_scratch_lambda] if inj_gate_own_group else []))
         scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambdas)
         if is_main:
             print(f"[INFO] lr_schedule=two_stage: injector/predictor/bridge lr constant until step {s2}, "
@@ -1240,6 +1268,7 @@ def main():
                 scheduler.step()
             if gate is not None:
                 log_entry["guidance_gate_absmean"] = torch.tanh(gate.detach()).abs().mean().item()
+            log_entry["injector_gates"] = [round(g.item(), 5) for g in inj_gates]
             step += 1
             if is_ddp() and args.ddp_check_every and step % args.ddp_check_every == 0:
                 fp = params_fingerprint(all_params)
@@ -1267,6 +1296,7 @@ def main():
             if is_main and args.save_every_steps and step % args.save_every_steps == 0:
                 ckpt_step = {
                     "step": step, "injection_mode": args.injection_mode, "layer_strategy": args.layer_strategy,
+                    "injector_condition": args.injector_condition,
                     "no_jepa_injection": args.no_jepa_injection, "rev_caption_mode": args.rev_caption_mode,
                     "injector_state": injector.state_dict(),
                     "predictor_state": predictor.state_dict(), "bridge_state": bridge.state_dict(),
@@ -1312,6 +1342,7 @@ def main():
                     best_fwd_val_acc = fwd_val_tally.acc
                     ckpt_fwd = {"step": step, "val_acc": fwd_val_tally.acc,
                                 "injection_mode": args.injection_mode, "layer_strategy": args.layer_strategy,
+                                "injector_condition": args.injector_condition,
                                 "no_jepa_injection": args.no_jepa_injection, "rev_caption_mode": args.rev_caption_mode,
                                 "injector_state": injector.state_dict(), "bridge_state": bridge.state_dict()}
                     if args.lora_vlm:

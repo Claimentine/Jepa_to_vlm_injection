@@ -1,0 +1,140 @@
+# Step 231: does the trained forward injection do anything? Score job-217 (step 2750) and job-221
+# (step 2500) with their injection hooks removed but their LoRA kept, on v4 val 500 and the full v4
+# test split. Their injection gates are ~0.003, so the accuracy is expected to barely change.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ruixin-v4-injoff-eval
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: topology.kubernetes.io/region
+                    operator: In
+                    values:
+                      - us-west
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values:
+                      - NVIDIA-A100-SXM4-80GB
+                      - NVIDIA-A100-80GB-PCIe
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values:
+                      - node-2-3.sdsc.optiputer.net
+                      - node-2-4.sdsc.optiputer.net
+      containers:
+        - name: eval
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command:
+            - "bash"
+          args:
+            - "-c"
+            - |
+              set -uo pipefail
+              PY=/home/jovyan/conda-envs/qwen3vl/bin/python
+              REPO=/code/Jepa_to_vlm_injection
+              OUT=/data/raw_data/injection_off_eval
+              cd "$REPO"
+              test -x "$PY" || { echo "no python env on this conda volume"; exit 3; }
+              mkdir -p "$OUT" /data/vans_work
+              ln -sfn /data/hf_data/vans_injection_backup /data/vans_work/clips
+              ln -sfn /data/hf_data/vans_injection_backup /data/vans_work/vjepa_cache_full
+              echo "node: $NODE_NAME"
+              nvidia-smi --query-gpu=index,name,memory.total --format=csv
+              # each checkpoint keeps its LoRA; only the injection hooks are removed. Compare with the
+              # same checkpoints' full evals (injection on): eval217 val .8635 test .8237,
+              # eval221 val .8735 test .8548
+              CKPTS=(--checkpoint "eval217_noinj=/data/raw_data/v4_b2_clean_runs/step_2750.pt"
+                     --checkpoint "eval221_noinj=/data/raw_data/v4_b2_accum6_clean_runs/step_2500.pt")
+              run() {  # name split part [extra]
+                echo "=== $1 ($(date -u +%H:%M)) ==="
+                VANS_WORK_ROOT=/data/vans_work "$PY" vans_qa/full_scale/eval_forward_checkpoint.py \
+                  "${CKPTS[@]}" --disable_injection --lora_vlm --lora_vlm_r 32 --lora_vlm_alpha 64 \
+                  --symmetric_options --resume --qa_split "$2" --split_part "$3" \
+                  --out_path "$OUT/fwd_$1.json" "${@:4}" > "$OUT/fwd_$1.log" 2>&1 || echo "STEP_FAILED $1"
+                grep -E "^\[RESULT|usable items|disable_injection" "$OUT/fwd_$1.log" || true
+              }
+              run v4_val500 /data/raw_data/qa_split_temporal_v4.json val --limit 500 --option_seed_offset 7919
+              run v4_test /data/raw_data/qa_split_temporal_v4.json test
+              echo "SCRIPT_DONE"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: VANS_ROOT
+              value: /data
+            - name: VANS_WORK_ROOT
+              value: /data/vans_work
+            - name: THINKJEPA_ROOT
+              value: /home/jovyan/ThinkJEPA
+            - name: HF_HOME
+              value: /data/hf_cache
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: FORCE_QWENVL_VIDEO_READER
+              value: decord
+          resources:
+            requests:
+              cpu: "2"
+              memory: "16Gi"
+              ephemeral-storage: "4Gi"
+              nvidia.com/a100: "1"
+            limits:
+              cpu: "2.4"
+              memory: "19Gi"
+              ephemeral-storage: "6Gi"
+              nvidia.com/a100: "1"
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /code
+            - name: conda-storage
+              mountPath: /home/jovyan
+            - name: data-storage
+              mountPath: /data
+            - name: dshm
+              mountPath: /dev/shm
+      initContainers:
+        - name: init-clone-repo
+          image: alpine/git
+          resources:
+            requests: {cpu: "1", memory: "2Gi", ephemeral-storage: "1Gi"}
+            limits: {cpu: "1", memory: "2Gi", ephemeral-storage: "1200Mi"}
+          args:
+            - clone
+            - --single-branch
+            - https://github.com/Claimentine/Jepa_to_vlm_injection.git
+            - /opt/repo/Jepa_to_vlm_injection
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /opt/repo
+      volumes:
+        - name: git-repo-code
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+        - name: conda-storage
+          persistentVolumeClaim:
+            claimName: ruixin-conda-vol-ddp2
+        - name: data-storage
+          persistentVolumeClaim:
+            claimName: jepa-vlm-injection-data-vol
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      restartPolicy: Never
+
+# Apply with:
+#   kubectl apply -f job-231-injection-off-eval.yaml -n williamli-scvl
