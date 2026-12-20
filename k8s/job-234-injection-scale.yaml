@@ -1,0 +1,130 @@
+# Step 234: how large is the forward injection's update relative to the hidden states? Per injected
+# layer on 30 v4 val items: hidden-state norm, cross-attention output norm, and the resulting
+# update/hidden ratio for several gate values (gate 0.1 in job-232 sent forward QA to chance).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ruixin-v4-injscale
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: topology.kubernetes.io/region
+                    operator: In
+                    values:
+                      - us-west
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values:
+                      - NVIDIA-A100-SXM4-80GB
+                      - NVIDIA-A100-80GB-PCIe
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values:
+                      - node-2-3.sdsc.optiputer.net
+                      - node-2-4.sdsc.optiputer.net
+      containers:
+        - name: eval
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command:
+            - "bash"
+          args:
+            - "-c"
+            - |
+              set -uo pipefail
+              PY=/home/jovyan/conda-envs/qwen3vl/bin/python
+              REPO=/code/Jepa_to_vlm_injection
+              cd "$REPO"
+              test -x "$PY" || { echo "no python env on this conda volume"; exit 3; }
+              mkdir -p /data/vans_work
+              ln -sfn /data/hf_data/vans_injection_backup /data/vans_work/clips
+              ln -sfn /data/hf_data/vans_injection_backup /data/vans_work/vjepa_cache_full
+              echo "node: $NODE_NAME"
+              for C in v4_b2_accum6_clean_runs/step_2500.pt v4_b2_clean_runs/step_2750.pt v4_revnocap_injgate_runs/step_1250.pt; do
+                echo "=== /data/raw_data/$C ($(date -u +%H:%M)) ==="
+                [ -f "/data/raw_data/$C" ] || { echo "missing"; continue; }
+                VANS_WORK_ROOT=/data/vans_work "$PY" vans_qa/full_scale/measure_injection_scale.py \
+                  --checkpoint "/data/raw_data/$C" --qa_split /data/raw_data/qa_split_temporal_v4.json --limit 30 \
+                  2>&1 | grep -E "^\[SCALE\]|^\[INFO\] [0-9]+ items|Traceback|Error" || echo "STEP_FAILED $C"
+              done
+              echo "SCRIPT_DONE"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: VANS_ROOT
+              value: /data
+            - name: VANS_WORK_ROOT
+              value: /data/vans_work
+            - name: THINKJEPA_ROOT
+              value: /home/jovyan/ThinkJEPA
+            - name: HF_HOME
+              value: /data/hf_cache
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: FORCE_QWENVL_VIDEO_READER
+              value: decord
+          resources:
+            requests:
+              cpu: "2"
+              memory: "16Gi"
+              ephemeral-storage: "4Gi"
+              nvidia.com/a100: "1"
+            limits:
+              cpu: "2.4"
+              memory: "19Gi"
+              ephemeral-storage: "6Gi"
+              nvidia.com/a100: "1"
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /code
+            - name: conda-storage
+              mountPath: /home/jovyan
+            - name: data-storage
+              mountPath: /data
+            - name: dshm
+              mountPath: /dev/shm
+      initContainers:
+        - name: init-clone-repo
+          image: alpine/git
+          resources:
+            requests: {cpu: "1", memory: "2Gi", ephemeral-storage: "1Gi"}
+            limits: {cpu: "1", memory: "2Gi", ephemeral-storage: "1200Mi"}
+          args:
+            - clone
+            - --single-branch
+            - https://github.com/Claimentine/Jepa_to_vlm_injection.git
+            - /opt/repo/Jepa_to_vlm_injection
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /opt/repo
+      volumes:
+        - name: git-repo-code
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+        - name: conda-storage
+          persistentVolumeClaim:
+            claimName: ruixin-conda-vol
+        - name: data-storage
+          persistentVolumeClaim:
+            claimName: jepa-vlm-injection-data-vol
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      restartPolicy: Never
+
+# Apply with:
+#   kubectl apply -f job-234-injection-scale.yaml -n williamli-scvl
