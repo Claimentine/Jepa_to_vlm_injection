@@ -104,6 +104,7 @@ if _THIS_DIR not in sys.path:
 from common.jepa_injection_model import (  # noqa: E402
     DecoderLayerInjectionHook,
     LayerWiseJEPAInjector,
+    past_future_condition,
     resolve_decoder_layers,
     select_layer_indices,
 )
@@ -476,6 +477,13 @@ def main():
     ap.add_argument("--injector_condition", default="jepa", choices=["jepa", "random"],
                     help="random: the injector gets fixed-seed noise of the same shape instead of the "
                          "V-JEPA features (content-free control with identical architecture)")
+    ap.add_argument("--inject_future", default="off", choices=["off", "detached", "grad"],
+                    help="forward QA: also inject the reverse predictor's PREDICTION of the next clip "
+                         "(from the past clip's V-JEPA features and the VLM's prompt hidden states, no "
+                         "caption -- nothing a real deployment lacks), concatenated after the past clip's "
+                         "tokens with a learned type embedding. detached: the forward loss does not train "
+                         "the predictor; grad: it does. The predictor's inputs come from --cache_dir's "
+                         "reverse cache, reading only the past clip's arrays (rev.load_past_only).")
     ap.add_argument("--clip_per_module", action="store_true",
                     help="clip the injector, predictor and bridge gradients separately (each to "
                          "--grad_clip_norm) instead of as one group: with the injection on, the injector's "
@@ -610,6 +618,12 @@ def main():
     if rev_mode in ("distractor", "generate") and not args.eval_only:
         ap.error(f"--rev_caption_mode {rev_mode} is for --eval_only; train with true or none")
     rev_distractor_of = {}  # filled by --eval_only before a distractor-mode evaluation
+    inject_future = args.inject_future != "off"
+    if inject_future and args.no_jepa_injection:
+        ap.error("--inject_future needs the injection on (not --no_jepa_injection)")
+    if inject_future and rev_mode != "none":
+        # the predictor's guidance in the forward pass never sees a caption; train it the same way
+        ap.error("--inject_future: use --rev_caption_mode none")
 
     def prepare_rev_live(pid):
         p = rev.prepare_pair_live(args.cache_dir, pid)
@@ -644,7 +658,9 @@ def main():
 
         def load_fwd():
             handle = fwd.start_decode(fwd_item["in_clip"], prompt_text)
-            return handle.abs_path, fwd.finish_decode(handle), fwd.load_vjepa_in_feats(fwd_item["in_clip"])
+            past = rev.load_past_only(args.cache_dir, fwd_item["pid"]) if inject_future else None
+            return (handle.abs_path, fwd.finish_decode(handle), fwd.load_vjepa_in_feats(fwd_item["in_clip"]),
+                    past)
 
         halves = []
         for load in (load_fwd if prompt_text is not None else None,
@@ -675,6 +691,15 @@ def main():
     if args.injector_condition != "jepa" and is_main:
         print(f"[INFO] --injector_condition {args.injector_condition}: the injector sees noise, "
               "not the V-JEPA features (control)", flush=True)
+    future_type = None
+    if inject_future:
+        # learned type embedding for the predicted-future tokens; registered on the injector so it
+        # is saved, optimised and clipped with it
+        injector.register_parameter("future_type", nn.Parameter(torch.zeros(1, 1, hidden_size, device=device)))
+        future_type = injector.future_type
+        if is_main:
+            print(f"[INFO] --inject_future {args.inject_future}: forward QA also gets the predictor's "
+                  "predicted next clip (past-only inputs)", flush=True)
     hook = DecoderLayerInjectionHook(model, injector)
     if args.no_jepa_injection:
         # hook.set() still stores a condition, but with no registered
@@ -711,10 +736,28 @@ def main():
     predictor.guidance_old_adapter = ForwardingAdapter(bridge.vlm_to_jepa, predictor.context_adapter)
     predictor.guidance_new_adapter = ForwardingAdapter(bridge.vlm_to_jepa, predictor.context_adapter)
 
+    def fwd_condition_fn(item, feats):
+        """validation/test: past + predicted-future condition (predictor in eval mode, no grad)"""
+        past = rev.load_past_only(args.cache_dir, item["pid"])
+        was_training = predictor.training
+        predictor.eval()
+        try:
+            with torch.no_grad():
+                predicted = rev.predict_future(predictor, past, device)
+        finally:
+            predictor.train(was_training)
+        return past_future_condition(injector, feats, predicted, future_type)
+
+    fwd_cond = fwd_condition_fn if inject_future else None
+
     resume_step = 0
     if args.resume_from:
         ckpt = torch.load(args.resume_from, map_location=device, weights_only=False)
-        injector.load_state_dict(ckpt["injector_state"])
+        missing, unexpected = injector.load_state_dict(ckpt["injector_state"], strict=False)
+        if unexpected or set(missing) - {"future_type"}:
+            raise RuntimeError(f"injector_state mismatch: missing={missing} unexpected={unexpected}")
+        if missing and is_main:
+            print("[INFO] future_type not in the checkpoint: starts at zero", flush=True)
         predictor.load_state_dict(ckpt["predictor_state"])
         bridge.load_state_dict(ckpt["bridge_state"])
         if args.lora_vlm and "vlm_lora_state" in ckpt:
@@ -804,12 +847,16 @@ def main():
     if args.resume_from:
         opt_path = os.path.join(os.path.dirname(args.resume_from), "optimizer_last.pt")
         saved = torch.load(opt_path, map_location="cpu", weights_only=False) if os.path.exists(opt_path) else {}
-        if saved.get("step") == resume_step and saved.get("shapes") == [tuple(p.shape) for p in all_params]:
+        # A checkpoint from before --inject_future has no future_type: its moments start at
+        # zero and every other parameter keeps its own.
+        saved_params = [p for p in all_params
+                        if not (future_type is not None and p is future_type and len(saved.get("shapes", ())) == len(all_params) - 1)]
+        if saved.get("step") == resume_step and saved.get("shapes") == [tuple(p.shape) for p in saved_params]:
             # moments only: the learning rates come from this run's flags and schedule.
             # The file indexes the moments in all_params order; the groups above may
             # order the parameters differently (the gate's own group goes last).
             new_index = {id(p): i for i, p in enumerate(p for g in opt.param_groups for p in g["params"])}
-            state = {new_index[id(p)]: saved["state"][i] for i, p in enumerate(all_params) if i in saved["state"]}
+            state = {new_index[id(p)]: saved["state"][i] for i, p in enumerate(saved_params) if i in saved["state"]}
             opt.load_state_dict({**opt.state_dict(), "state": state})
             if is_main:
                 print(f"[INFO] resumed AdamW state from {opt_path}", flush=True)
@@ -861,7 +908,7 @@ def main():
                 tally = fwd.AccTally.merge(sharded_eval(lambda: fwd.evaluate_logprob(
                     model, processor, hook, injector, fwd_items, "cross_attn", n_tokens, placeholder_id, device,
                     random.Random(args.seed + VAL_SEED_OFFSET),
-                    symmetric=args.symmetric_options, shard=(rank, world_size),
+                    symmetric=args.symmetric_options, shard=(rank, world_size), condition_fn=fwd_cond,
                 ).items, world_size))
             hook.clear()  # the reverse direction never runs with a JEPA condition set
             rev_metrics, n_rev = merge_rev_metrics(sharded_eval(
@@ -1066,7 +1113,7 @@ def main():
                             (fwd_data, fwd_err), _ = prepare_train_pair((fwd_item, rev_pid, prompt_text))
                             if fwd_err is not None:
                                 raise fwd_err
-                        abs_path, decoded, feats_np = fwd_data
+                        abs_path, decoded, feats_np, past = fwd_data
                         inputs = fwd.build_inputs_from_decoded(processor, abs_path, prompt_text, decoded)
                     model_inputs = fwd.prepare_model_inputs(inputs, "cross_attn", n_tokens, placeholder_id)
                     model_inputs = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in model_inputs.items()}
@@ -1082,7 +1129,14 @@ def main():
                         feats_np = fwd.load_vjepa_in_feats(fwd_item["in_clip"])
                     jepa_feats = torch.from_numpy(feats_np).unsqueeze(0).to(device)
                     pooled_jepa = jepa_feats.mean(dim=(1, 2))
-                    condition = injector.condition(jepa_feats)
+                    if inject_future:
+                        if cached is not None:
+                            past = rev.load_past_only(args.cache_dir, fwd_item["pid"])
+                        with torch.set_grad_enabled(args.inject_future == "grad"):
+                            predicted = rev.predict_future(predictor, past, device)
+                        condition = past_future_condition(injector, jepa_feats, predicted, future_type)
+                    else:
+                        condition = injector.condition(jepa_feats)
                     hook.set(condition)
                     if args.symmetric_options:
                         # index 0 = correct caption, 1 = distractor
@@ -1296,7 +1350,7 @@ def main():
             if is_main and args.save_every_steps and step % args.save_every_steps == 0:
                 ckpt_step = {
                     "step": step, "injection_mode": args.injection_mode, "layer_strategy": args.layer_strategy,
-                    "injector_condition": args.injector_condition,
+                    "injector_condition": args.injector_condition, "inject_future": args.inject_future,
                     "no_jepa_injection": args.no_jepa_injection, "rev_caption_mode": args.rev_caption_mode,
                     "injector_state": injector.state_dict(),
                     "predictor_state": predictor.state_dict(), "bridge_state": bridge.state_dict(),
@@ -1316,7 +1370,7 @@ def main():
                 fwd_val_tally = fwd.AccTally.merge(sharded_eval(lambda: fwd.evaluate_logprob(
                     model, processor, hook, injector, fwd_val, "cross_attn", n_tokens, placeholder_id, device,
                     random.Random(args.seed + VAL_SEED_OFFSET),
-                    symmetric=args.symmetric_options, shard=(rank, world_size),
+                    symmetric=args.symmetric_options, shard=(rank, world_size), condition_fn=fwd_cond,
                 ).items, world_size))
                 rev_val_metrics, n_rev_val = merge_rev_metrics(sharded_eval(
                     lambda: rev.evaluate(predictor, get_rev_pair, rev_val[rank::world_size], "crossattn", device,
@@ -1342,9 +1396,11 @@ def main():
                     best_fwd_val_acc = fwd_val_tally.acc
                     ckpt_fwd = {"step": step, "val_acc": fwd_val_tally.acc,
                                 "injection_mode": args.injection_mode, "layer_strategy": args.layer_strategy,
-                                "injector_condition": args.injector_condition,
+                                "injector_condition": args.injector_condition, "inject_future": args.inject_future,
                                 "no_jepa_injection": args.no_jepa_injection, "rev_caption_mode": args.rev_caption_mode,
                                 "injector_state": injector.state_dict(), "bridge_state": bridge.state_dict()}
+                    if inject_future:  # the forward direction needs the predictor
+                        ckpt_fwd["predictor_state"] = predictor.state_dict()
                     if args.lora_vlm:
                         ckpt_fwd["vlm_lora_state"] = lora_state_dict(model)
                     save_atomic(ckpt_fwd, os.path.join(run_dir, "best_forward.pt"))

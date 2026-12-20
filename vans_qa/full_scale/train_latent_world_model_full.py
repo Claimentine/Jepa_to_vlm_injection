@@ -346,6 +346,40 @@ def forward_step(predictor, in_feats, out_feats, extras, guidance, device):
     return metrics
 
 
+PAST_ONLY_KEYS = ("vjepa_input_feats", "vlm_old")
+
+
+def load_past_only(cache_dir, pid):
+    """The predictor's inputs for pid, from the reverse cache, using ONLY the past: the
+    past clip's V-JEPA features and the VLM's hidden states for the prompt (past frames +
+    question, no caption). The cache file also holds the target clip (features, frames)
+    and the caption's hidden states; none of those arrays is ever decoded here. Returns
+    numpy arrays (no device work), so it can run in a background thread."""
+    from common.file_timeout import np_load_with_timeout
+
+    d = np_load_with_timeout(os.path.join(cache_dir, f"{pid}.npz"))
+    return {k: d[k].astype(np.float32) for k in PAST_ONLY_KEYS}
+
+
+def predict_future(predictor, past, device):
+    """Predict the next clip's V-JEPA features from load_past_only()'s output:
+    (1, T_PER_CLIP, P_PATCHES, D_EMBED). The guidance gets vlm_new=None, as in
+    --rev_caption_mode none. The target half of the token sequence is zeros: only the
+    context indices (the past clip) are gathered, exactly as forward_step does."""
+    assert set(past) == set(PAST_ONLY_KEYS), sorted(past)
+    in_feats = torch.from_numpy(past["vjepa_input_feats"]).unsqueeze(0).to(device)
+    B = in_feats.shape[0]
+    x_seq = flatten_temporal_patch_tokens(torch.cat([in_feats, torch.zeros_like(in_feats)], dim=1))
+    idx_ctx_1d = build_temporal_patch_indices(P_PATCHES, 0, T_PER_CLIP)
+    idx_tgt_1d = build_temporal_patch_indices(P_PATCHES, T_PER_CLIP, 2 * T_PER_CLIP)
+    masks_x = repeat_indices_for_batch(idx_ctx_1d.long(), B, device=x_seq.device)
+    masks_y = repeat_indices_for_batch(idx_tgt_1d.long(), B, device=x_seq.device)
+    x_ctxt = x_seq.gather(dim=1, index=masks_x.unsqueeze(-1).expand(-1, -1, D_EMBED))
+    extras = {"vlm_old": torch.from_numpy(past["vlm_old"]).to(device), "vlm_new": None}
+    ext = build_thinkjepa_guidance_inputs(extras=extras, args=GUIDANCE_ARGS, device=device)
+    return predictor(x_ctxt, masks_x, masks_y, ext=ext).view(B, T_PER_CLIP, P_PATCHES, D_EMBED)
+
+
 def prefetched(fn, items, depth=2):
     """Yields (item, future of fn(item)) in order, keeping `depth` items ahead
     running in background threads."""

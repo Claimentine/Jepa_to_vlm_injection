@@ -324,6 +324,17 @@ class LayerWiseJEPAInjector(nn.Module):
         return hidden_states + update
 
 
+def past_future_condition(injector, past_feats, future_feats, future_type):
+    """cross_attn condition over the past clip's V-JEPA tokens AND a predicted next clip's:
+    both go through the same conditioner, the future tokens get a learned type embedding
+    (the cross-attention has no positional encoding, so without it past and predicted-future
+    tokens would be indistinguishable), and the two are concatenated along the token axis."""
+    assert injector.mode == "cross_attn", "past+future conditioning needs injection_mode cross_attn"
+    past = injector.condition(past_feats)
+    future = injector.condition(future_feats.to(past_feats.dtype)) + future_type.to(past.dtype)
+    return torch.cat([past, future], dim=1)
+
+
 class LanguageModelInjectionHook:
     """Registers a forward-pre-hook on `model.model.language_model` that
     overwrites the first `n_tokens` positions of `inputs_embeds` with

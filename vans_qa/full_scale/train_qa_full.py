@@ -42,8 +42,8 @@ from common.lora import (  # noqa: E402
     apply_lora_to_all_layers, freeze_all_except_lora, lora_trainable_param_count, lora_state_dict,
 )
 
-BASE = os.environ.get("VANS_ROOT", "/projects/bhay/william/ruixin/vans_world_model")
-WORK_BASE = os.environ.get("VANS_WORK_ROOT", "/work/nvme/bdqf/yli8/vans_raw_data")  # relocated off the near-full /projects/bhay allocation
+BASE = os.environ.get("VANS_ROOT", "./data/vans")
+WORK_BASE = os.environ.get("VANS_WORK_ROOT", "./data/vans_work")
 MODEL_ID = "Qwen/Qwen3-VL-2B-Thinking"
 VJEPA_CACHE = os.path.join(WORK_BASE, "vjepa_cache_full")
 VLM_CACHE = os.path.join(WORK_BASE, "vlm_guidance_cache_full")
@@ -495,9 +495,12 @@ def _start_item_decode(item, rng, precompute_cache_dir=None):
 
 
 def evaluate_logprob(model, processor, hook, injector, items, injection_site, n_tokens, placeholder_id, device, rng,
-                      prefetch_depth=2, precompute_cache_dir=None, symmetric=False, shard=(0, 1)):
+                      prefetch_depth=2, precompute_cache_dir=None, symmetric=False, shard=(0, 1),
+                      condition_fn=None):
     """shard=(rank, world_size): score only items[rank::world_size], each with the
-    option order it would get in an unsharded call; merge with AccTally.merge()."""
+    option order it would get in an unsharded call; merge with AccTally.merge().
+    condition_fn (optional): (item, feats) -> the injection condition, in place of
+    injector.condition(feats) (e.g. past + predicted-future tokens)."""
     rank, world_size = shard
     if world_size > 1:
         own, rngs = [], []
@@ -553,7 +556,10 @@ def evaluate_logprob(model, processor, hook, injector, items, injection_site, n_
                 model_inputs = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in model_inputs.items()}
 
                 feats = torch.from_numpy(feats_np).unsqueeze(0).to(device)
-                condition = injector(feats) if injection_site == "prefix" else injector.condition(feats)
+                if condition_fn is not None:
+                    condition = condition_fn(item, feats)
+                else:
+                    condition = injector(feats) if injection_site == "prefix" else injector.condition(feats)
                 hook.set(condition)
                 if symmetric:
                     swapped = build_inputs_from_decoded(

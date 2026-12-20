@@ -68,6 +68,7 @@ from common.lora import (  # noqa: E402
 import train_qa_full as fwd  # noqa: E402
 
 NONE_SENTINEL = "NONE"
+DEFAULT_FUTURE_CACHE = "/data/vans_work/rev_cache_merged_v4"
 
 
 def evaluate_logprob_none(model, processor, items, device, rng, prefetch_depth=4, precompute_cache_dir=None,
@@ -134,7 +135,11 @@ def evaluate_logprob_none(model, processor, items, device, rng, prefetch_depth=4
     return tally
 
 
-def load_checkpoint_into_fresh_injector(checkpoint_path, model, hidden_size, default_layer_strategy, seed, device):
+def load_checkpoint_into_fresh_injector(checkpoint_path, model, hidden_size, default_layer_strategy, seed, device,
+                                        future_cache_dir=DEFAULT_FUTURE_CACHE):
+    """Returns (injector, no_injection). For a --inject_future checkpoint the injector also
+    carries .condition_fn(item, feats): past + the predictor's predicted next clip, built
+    from the reverse cache's past-only arrays (else .condition_fn is None)."""
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
     # Older checkpoints (job-22 through job-79) predate these fields -- they
     # were all cross_attn/middle4, so that's the correct fallback, not just
@@ -165,8 +170,29 @@ def load_checkpoint_into_fresh_injector(checkpoint_path, model, hidden_size, def
         bridge = CrossModalBridge(jepa_dim=1024, vlm_dim=2048, hidden_dim=hidden_dim).to(device)
         injector.conditioner.adapter.mlp[0] = ForwardingAdapter(bridge.jepa_to_vlm)
         bridge.load_state_dict(bridge_state)
+    inject_future = ckpt.get("inject_future", "off") != "off"
+    if inject_future:
+        injector.register_parameter("future_type", torch.nn.Parameter(torch.zeros(1, 1, hidden_size, device=device)))
     injector.load_state_dict(ckpt["injector_state"])
     injector.eval()
+    injector.condition_fn = None
+    if inject_future:
+        import train_latent_world_model_full as rev
+        from common.jepa_injection_model import past_future_condition
+        predictor = rev.build_predictor(device, guidance="crossattn")
+        predictor.guidance_old_adapter = ForwardingAdapter(bridge.vlm_to_jepa, predictor.context_adapter)
+        predictor.guidance_new_adapter = ForwardingAdapter(bridge.vlm_to_jepa, predictor.context_adapter)
+        predictor.load_state_dict(ckpt["predictor_state"])
+        predictor.eval()
+
+        def condition_fn(item, feats):
+            with torch.no_grad():
+                predicted = rev.predict_future(predictor, rev.load_past_only(future_cache_dir, item["pid"]), device)
+            return past_future_condition(injector, feats, predicted, injector.future_type)
+
+        injector.condition_fn = condition_fn
+        print(f"[INFO] {checkpoint_path}: inject_future={ckpt['inject_future']} -- predicting the next clip "
+              f"from past-only inputs in {future_cache_dir}", flush=True)
     if "vlm_lora_state" in ckpt:
         # model is already LoRA-wrapped by the caller (--lora_vlm, applied
         # once up front) -- just load this checkpoint's own deltas on top.
@@ -353,6 +379,7 @@ def main():
                     tally = fwd.evaluate_logprob(
                         model, processor, hook, injector, items, "cross_attn", n_tokens, placeholder_id, device, rng,
                         precompute_cache_dir=cache_dir, symmetric=args.symmetric_options,
+                        condition_fn=injector.condition_fn,
                     )
                 finally:
                     hook.remove()
