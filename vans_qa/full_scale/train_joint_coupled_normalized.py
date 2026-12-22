@@ -482,8 +482,11 @@ def main():
                          "(from the past clip's V-JEPA features and the VLM's prompt hidden states, no "
                          "caption -- nothing a real deployment lacks), concatenated after the past clip's "
                          "tokens with a learned type embedding. detached: the forward loss does not train "
-                         "the predictor; grad: it does. The predictor's inputs come from --cache_dir's "
-                         "reverse cache, reading only the past clip's arrays (rev.load_past_only).")
+                         "the predictor; grad: it does (and, under --live_vlm, the VLM LoRA through the "
+                         "predictor's guidance). The past clip's features come from --cache_dir's reverse "
+                         "cache (rev.load_past_only reads only past arrays); under --live_vlm the VLM states "
+                         "are recomputed by the current VLM from the decoded past clip, exactly as reverse "
+                         "training computes them (logged per step as future_vlm_live).")
     ap.add_argument("--clip_per_module", action="store_true",
                     help="clip the injector, predictor and bridge gradients separately (each to "
                          "--grad_clip_norm) instead of as one group: with the injection on, the injector's "
@@ -658,7 +661,7 @@ def main():
 
         def load_fwd():
             handle = fwd.start_decode(fwd_item["in_clip"], prompt_text)
-            past = rev.load_past_only(args.cache_dir, fwd_item["pid"]) if inject_future else None
+            past = rev.load_past_only(args.cache_dir, fwd_item["pid"], live=args.live_vlm) if inject_future else None
             return (handle.abs_path, fwd.finish_decode(handle), fwd.load_vjepa_in_feats(fwd_item["in_clip"]),
                     past)
 
@@ -699,7 +702,9 @@ def main():
         future_type = injector.future_type
         if is_main:
             print(f"[INFO] --inject_future {args.inject_future}: forward QA also gets the predictor's "
-                  "predicted next clip (past-only inputs)", flush=True)
+                  "predicted next clip (past-only inputs); its vlm_old "
+                  + ("is computed live by the current VLM, as in reverse training" if args.live_vlm
+                     else "is the reverse cache's frozen one"), flush=True)
     hook = DecoderLayerInjectionHook(model, injector)
     if args.no_jepa_injection:
         # hook.set() still stores a condition, but with no registered
@@ -736,14 +741,21 @@ def main():
     predictor.guidance_old_adapter = ForwardingAdapter(bridge.vlm_to_jepa, predictor.context_adapter)
     predictor.guidance_new_adapter = ForwardingAdapter(bridge.vlm_to_jepa, predictor.context_adapter)
 
+    def predict_future_from_past(past):
+        """The predicted next clip from load_past_only()'s output. Under --live_vlm its
+        vlm_old comes from the current (LoRA) VLM, as in reverse training; the caller
+        decides grad mode. Called before hook.set(), so no injection is active."""
+        vlm_old = rev.past_vlm_old(past, device, model, processor, qwen_guidance_saved, qwen_guidance_args)
+        return rev.predict_future(predictor, past["vjepa_input_feats"], vlm_old, device), "vlm_old" not in past
+
     def fwd_condition_fn(item, feats):
         """validation/test: past + predicted-future condition (predictor in eval mode, no grad)"""
-        past = rev.load_past_only(args.cache_dir, item["pid"])
+        past = rev.load_past_only(args.cache_dir, item["pid"], live=args.live_vlm)
         was_training = predictor.training
         predictor.eval()
         try:
             with torch.no_grad():
-                predicted = rev.predict_future(predictor, past, device)
+                predicted, _ = predict_future_from_past(past)
         finally:
             predictor.train(was_training)
         return past_future_condition(injector, feats, predicted, future_type)
@@ -1131,9 +1143,11 @@ def main():
                     pooled_jepa = jepa_feats.mean(dim=(1, 2))
                     if inject_future:
                         if cached is not None:
-                            past = rev.load_past_only(args.cache_dir, fwd_item["pid"])
+                            past = rev.load_past_only(args.cache_dir, fwd_item["pid"], live=args.live_vlm)
+                        # grad: the forward loss also trains the predictor and, through the
+                        # live vlm_old, the VLM LoRA; detached: neither
                         with torch.set_grad_enabled(args.inject_future == "grad"):
-                            predicted = rev.predict_future(predictor, past, device)
+                            predicted, log_entry["future_vlm_live"] = predict_future_from_past(past)
                         condition = past_future_condition(injector, jepa_feats, predicted, future_type)
                     else:
                         condition = injector.condition(jepa_feats)
@@ -1350,7 +1364,7 @@ def main():
             if is_main and args.save_every_steps and step % args.save_every_steps == 0:
                 ckpt_step = {
                     "step": step, "injection_mode": args.injection_mode, "layer_strategy": args.layer_strategy,
-                    "injector_condition": args.injector_condition, "inject_future": args.inject_future,
+                    "injector_condition": args.injector_condition, "inject_future": args.inject_future, "future_vlm": "live" if args.live_vlm else "cached",
                     "no_jepa_injection": args.no_jepa_injection, "rev_caption_mode": args.rev_caption_mode,
                     "injector_state": injector.state_dict(),
                     "predictor_state": predictor.state_dict(), "bridge_state": bridge.state_dict(),
@@ -1396,7 +1410,7 @@ def main():
                     best_fwd_val_acc = fwd_val_tally.acc
                     ckpt_fwd = {"step": step, "val_acc": fwd_val_tally.acc,
                                 "injection_mode": args.injection_mode, "layer_strategy": args.layer_strategy,
-                                "injector_condition": args.injector_condition, "inject_future": args.inject_future,
+                                "injector_condition": args.injector_condition, "inject_future": args.inject_future, "future_vlm": "live" if args.live_vlm else "cached",
                                 "no_jepa_injection": args.no_jepa_injection, "rev_caption_mode": args.rev_caption_mode,
                                 "injector_state": injector.state_dict(), "bridge_state": bridge.state_dict()}
                     if inject_future:  # the forward direction needs the predictor

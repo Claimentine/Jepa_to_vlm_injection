@@ -226,9 +226,11 @@ def prepare_pair_live(cache_dir, pid):
     from cache_train.rebuild_causal_cache import NUM_PAST_FRAMES
     from common.live_vlm_guidance import decode_clip_with_timeout, decode_frames_at_timestamps
 
-    from common.file_timeout import np_load_with_timeout
+    from common.file_timeout import LazyNpz
 
-    d = np_load_with_timeout(os.path.join(cache_dir, f"{pid}.npz"))
+    # Only the arrays used below; vlm_old/vlm_new (~40 MB of a ~54 MB file) are read
+    # only in the frozen fallback, and past_imgs/target_imgs never.
+    d = LazyNpz(os.path.join(cache_dir, f"{pid}.npz"), prefetch=LIVE_PAIR_KEYS)
     feats = {"in_feats": d["vjepa_input_feats"].astype(np.float32),
              "out_feats": d["vjepa_target_feats"].astype(np.float32)}
 
@@ -236,10 +238,10 @@ def prepare_pair_live(cache_dir, pid):
     correct_caption = str(d["correct_caption"])
     video_path = None
     clip_meta = None
-    if "in_clip_relpath" in d.files:
+    if "in_clip_relpath" in d:
         in_clip_relpath = str(d["in_clip_relpath"])
         video_path = in_clip_relpath if os.path.exists(in_clip_relpath) else None
-    elif "past_clip_path" in d.files:
+    elif "past_clip_path" in d:
         # Ego4D expansion (extract_ego4d_expansion_feats.py): its own past clip,
         # no frozen vlm_old/vlm_new to fall back on
         clip_mp4 = str(d["past_clip_path"])
@@ -267,7 +269,7 @@ def prepare_pair_live(cache_dir, pid):
         # same arrays load_pair (the non-live path) returns.
         return {**feats, "vlm_old": d["vlm_old"].astype(np.float32), "vlm_new": d["vlm_new"].astype(np.float32)}
 
-    if "in_clip_relpath" in d.files:
+    if "in_clip_relpath" in d:
         past_frames, past_times, in_fps = decode_clip_with_timeout(video_path, NUM_PAST_FRAMES)
     else:
         past_times_target = d["past_frame_times_seconds"].astype(np.float64)
@@ -346,28 +348,61 @@ def forward_step(predictor, in_feats, out_feats, extras, guidance, device):
     return metrics
 
 
-PAST_ONLY_KEYS = ("vjepa_input_feats", "vlm_old")
+# prepare_pair_live's arrays, read in one open (not every pid has every key)
+LIVE_PAIR_KEYS = ("vjepa_input_feats", "vjepa_target_feats", "question", "correct_caption", "in_clip_relpath",
+                  "past_clip_path", "video_uid", "annotation_source", "past_frame_times_seconds")
+# The only arrays of a reverse-cache file load_past_only may read: the past clip's
+# features, the question, the past clip's path and (frozen fallback only) vlm_old, the
+# frozen VLM's states for past frames + question. Never the target clip or the caption.
+PAST_ONLY_KEYS = ("vjepa_input_feats", "question", "in_clip_relpath", "vlm_old")
 
 
-def load_past_only(cache_dir, pid):
-    """The predictor's inputs for pid, from the reverse cache, using ONLY the past: the
-    past clip's V-JEPA features and the VLM's hidden states for the prompt (past frames +
-    question, no caption). The cache file also holds the target clip (features, frames)
-    and the caption's hidden states; none of those arrays is ever decoded here. Returns
-    numpy arrays (no device work), so it can run in a background thread."""
-    from common.file_timeout import np_load_with_timeout
+def load_past_only(cache_dir, pid, live=False):
+    """The predictor's inputs for pid, from the reverse cache, using ONLY the past.
+    Returns numpy arrays/strings (no device work), so it can run in a background thread.
 
-    d = np_load_with_timeout(os.path.join(cache_dir, f"{pid}.npz"))
-    return {k: d[k].astype(np.float32) for k in PAST_ONLY_KEYS}
+    live=False: {vjepa_input_feats, vlm_old} -- vlm_old as cached, from the frozen VLM.
+    live=True (--live_vlm runs): {vjepa_input_feats, past_frames, past_times, in_fps,
+      question} -- the past clip decoded exactly as prepare_pair_live does, for
+      past_vlm_old() to run through the current (LoRA) VLM: the same guidance the
+      predictor gets in reverse training under --rev_caption_mode none. Falls back to the
+      cached vlm_old when the clip is not on disk (then "vlm_old" is in the result)."""
+    from cache_train.rebuild_causal_cache import NUM_PAST_FRAMES
+    from common.file_timeout import LazyNpz
+    from common.live_vlm_guidance import decode_clip_with_timeout
+
+    d = LazyNpz(os.path.join(cache_dir, f"{pid}.npz"), prefetch=PAST_ONLY_KEYS[:3])
+    out = {"vjepa_input_feats": d["vjepa_input_feats"].astype(np.float32)}
+    clip = str(d["in_clip_relpath"]) if "in_clip_relpath" in d else None
+    if live and clip is not None and os.path.exists(clip):
+        past_frames, past_times, in_fps = decode_clip_with_timeout(clip, NUM_PAST_FRAMES)
+        out.update(past_frames=past_frames, past_times=past_times, in_fps=in_fps, question=str(d["question"]))
+    else:
+        out["vlm_old"] = d["vlm_old"].astype(np.float32)
+    return out
 
 
-def predict_future(predictor, past, device):
-    """Predict the next clip's V-JEPA features from load_past_only()'s output:
+def past_vlm_old(past, device, qwen_model=None, qwen_processor=None, qwen_saved=None, qwen_args=None):
+    """vlm_old for load_past_only()'s output: the cached array, or computed live through
+    qwen_model with no caption (answer_mode none). Carries gradients into the LoRA unless
+    the caller runs it under torch.no_grad(). The injection hooks must not be set."""
+    if "vlm_old" in past:
+        return torch.from_numpy(past["vlm_old"]).to(device)
+    from common.live_vlm_guidance import infer_qwen_teacher_forced_live
+
+    vlm_old, _ = infer_qwen_teacher_forced_live(
+        qwen_args, qwen_model, qwen_processor, qwen_saved, device,
+        past["past_frames"], past["past_times"], past["in_fps"], past["question"], "", answer_mode="none")
+    return vlm_old.float()
+
+
+def predict_future(predictor, in_feats_np, vlm_old, device):
+    """Predict the next clip's V-JEPA features from the past clip's features
+    (load_past_only()["vjepa_input_feats"]) and past_vlm_old()'s output:
     (1, T_PER_CLIP, P_PATCHES, D_EMBED). The guidance gets vlm_new=None, as in
     --rev_caption_mode none. The target half of the token sequence is zeros: only the
     context indices (the past clip) are gathered, exactly as forward_step does."""
-    assert set(past) == set(PAST_ONLY_KEYS), sorted(past)
-    in_feats = torch.from_numpy(past["vjepa_input_feats"]).unsqueeze(0).to(device)
+    in_feats = torch.from_numpy(in_feats_np).unsqueeze(0).to(device)
     B = in_feats.shape[0]
     x_seq = flatten_temporal_patch_tokens(torch.cat([in_feats, torch.zeros_like(in_feats)], dim=1))
     idx_ctx_1d = build_temporal_patch_indices(P_PATCHES, 0, T_PER_CLIP)
@@ -375,7 +410,7 @@ def predict_future(predictor, past, device):
     masks_x = repeat_indices_for_batch(idx_ctx_1d.long(), B, device=x_seq.device)
     masks_y = repeat_indices_for_batch(idx_tgt_1d.long(), B, device=x_seq.device)
     x_ctxt = x_seq.gather(dim=1, index=masks_x.unsqueeze(-1).expand(-1, -1, D_EMBED))
-    extras = {"vlm_old": torch.from_numpy(past["vlm_old"]).to(device), "vlm_new": None}
+    extras = {"vlm_old": vlm_old, "vlm_new": None}
     ext = build_thinkjepa_guidance_inputs(extras=extras, args=GUIDANCE_ARGS, device=device)
     return predictor(x_ctxt, masks_x, masks_y, ext=ext).view(B, T_PER_CLIP, P_PATCHES, D_EMBED)
 

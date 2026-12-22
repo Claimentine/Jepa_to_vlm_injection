@@ -69,6 +69,7 @@ import train_qa_full as fwd  # noqa: E402
 
 NONE_SENTINEL = "NONE"
 DEFAULT_FUTURE_CACHE = "/data/vans_work/rev_cache_merged_v4"
+QWEN_GUIDANCE_LAYERS = [0, 4, 8, 12, 16, 20, 24, 27]  # the trainer's --qwen_guidance_layers default
 
 
 def evaluate_logprob_none(model, processor, items, device, rng, prefetch_depth=4, precompute_cache_dir=None,
@@ -136,7 +137,7 @@ def evaluate_logprob_none(model, processor, items, device, rng, prefetch_depth=4
 
 
 def load_checkpoint_into_fresh_injector(checkpoint_path, model, hidden_size, default_layer_strategy, seed, device,
-                                        future_cache_dir=DEFAULT_FUTURE_CACHE):
+                                        future_cache_dir=DEFAULT_FUTURE_CACHE, processor=None):
     """Returns (injector, no_injection). For a --inject_future checkpoint the injector also
     carries .condition_fn(item, feats): past + the predictor's predicted next clip, built
     from the reverse cache's past-only arrays (else .condition_fn is None)."""
@@ -185,14 +186,29 @@ def load_checkpoint_into_fresh_injector(checkpoint_path, model, hidden_size, def
         predictor.load_state_dict(ckpt["predictor_state"])
         predictor.eval()
 
+        # live: vlm_old from this model (its LoRA loaded below) on the decoded past clip, as the
+        # trainer computed it; cached: the reverse cache's frozen vlm_old (job-235/236, pre-fix)
+        live = ckpt.get("future_vlm", "cached") == "live"
+        qwen_saved = qwen_args = None
+        if live:
+            from types import SimpleNamespace
+            from common.live_vlm_guidance import register_decoder_hooks_on_model
+            qwen_args = SimpleNamespace(qwen_res=256, layers=QWEN_GUIDANCE_LAYERS)
+            if getattr(model, "_future_guidance_saved", None) is None:
+                # once per model: the hooks record only while infer_qwen_teacher_forced_live arms them
+                model._future_guidance_saved, _ = register_decoder_hooks_on_model(model, QWEN_GUIDANCE_LAYERS)
+            qwen_saved = model._future_guidance_saved
+
         def condition_fn(item, feats):
+            past = rev.load_past_only(future_cache_dir, item["pid"], live=live)
             with torch.no_grad():
-                predicted = rev.predict_future(predictor, rev.load_past_only(future_cache_dir, item["pid"]), device)
+                vlm_old = rev.past_vlm_old(past, device, model, processor, qwen_saved, qwen_args)
+                predicted = rev.predict_future(predictor, past["vjepa_input_feats"], vlm_old, device)
             return past_future_condition(injector, feats, predicted, injector.future_type)
 
         injector.condition_fn = condition_fn
         print(f"[INFO] {checkpoint_path}: inject_future={ckpt['inject_future']} -- predicting the next clip "
-              f"from past-only inputs in {future_cache_dir}", flush=True)
+              f"from past-only inputs in {future_cache_dir}; vlm_old {'live' if live else 'cached'}", flush=True)
     if "vlm_lora_state" in ckpt:
         # model is already LoRA-wrapped by the caller (--lora_vlm, applied
         # once up front) -- just load this checkpoint's own deltas on top.
@@ -362,7 +378,8 @@ def main():
                 )
             else:
                 injector, no_injection = load_checkpoint_into_fresh_injector(
-                    checkpoint_path, model, hidden_size, args.layer_strategy, args.seed, device)
+                    checkpoint_path, model, hidden_size, args.layer_strategy, args.seed, device,
+                    processor=processor)
                 # A fresh hook per checkpoint (its pre_hook closures bake in this
                 # specific injector's own trained weights via self.injector.apply) --
                 # must remove() it before the next checkpoint's hook is created, or
