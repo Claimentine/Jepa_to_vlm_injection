@@ -5,6 +5,7 @@
 #  - cache files are read array by array (common/file_timeout.LazyNpz): the forward side reads
 #    ~8 MB instead of ~54 MB per item, the live reverse side skips vlm_old/past_imgs/target_imgs.
 #    235/236 ran 5-8x slower than job-229 and 235 aborted on reverse decode timeouts.
+# Memory 24/32Gi (was 16/19Gi): job-236 was OOMKilled at step ~1800 as read timeouts piled up.
 # Starts from the clean injector at step 1000, like 229/235/236. Compare with job-229 and 235/236.
 # A resubmit or retry resumes from the newest step_*.pt in its own run dir.
 apiVersion: batch/v1
@@ -109,12 +110,12 @@ spec:
           resources:
             requests:
               cpu: "1"
-              memory: "16Gi"
+              memory: "24Gi"
               ephemeral-storage: "4Gi"
               nvidia.com/a100: "1"
             limits:
               cpu: "1.2"
-              memory: "19Gi"
+              memory: "32Gi"
               ephemeral-storage: "6Gi"
               nvidia.com/a100: "1"
           volumeMounts:

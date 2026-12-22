@@ -863,12 +863,26 @@ def main():
         # zero and every other parameter keeps its own.
         saved_params = [p for p in all_params
                         if not (future_type is not None and p is future_type and len(saved.get("shapes", ())) == len(all_params) - 1)]
+        state = None
         if saved.get("step") == resume_step and saved.get("shapes") == [tuple(p.shape) for p in saved_params]:
             # moments only: the learning rates come from this run's flags and schedule.
-            # The file indexes the moments in all_params order; the groups above may
-            # order the parameters differently (the gate's own group goes last).
+            # Files with order=all_params index the moments in all_params order. Older
+            # files hold opt.state_dict()'s own indices, i.e. param-group order, which
+            # differs from all_params once a gate has its own group (it goes last) --
+            # read in all_params order, such a file put moments on the wrong tensors and
+            # every retry of jobs 235/236 crashed at its first opt.step(). For an older
+            # file take whichever order gives every moment its parameter's shape.
             new_index = {id(p): i for i, p in enumerate(p for g in opt.param_groups for p in g["params"])}
-            state = {new_index[id(p)]: saved["state"][i] for i, p in enumerate(saved_params) if i in saved["state"]}
+            saved_ids = {id(p) for p in saved_params}
+            orders = [saved_params]
+            if saved.get("order") != "all_params":
+                orders.append([p for g in opt.param_groups for p in g["params"] if id(p) in saved_ids])
+            for order in orders:
+                if all(tuple(saved["state"][i]["exp_avg"].shape) == tuple(p.shape)
+                       for i, p in enumerate(order) if i in saved["state"]):
+                    state = {new_index[id(p)]: saved["state"][i] for i, p in enumerate(order) if i in saved["state"]}
+                    break
+        if state is not None:
             opt.load_state_dict({**opt.state_dict(), "state": state})
             if is_main:
                 print(f"[INFO] resumed AdamW state from {opt_path}", flush=True)
@@ -1373,8 +1387,13 @@ def main():
                     ckpt_step["vlm_lora_state"] = lora_state_dict(model)
                 save_atomic(ckpt_step, os.path.join(run_dir, f"step_{step}.pt"))
                 # One file, overwritten: it makes resuming from the newest step_*.pt exact.
-                save_atomic({"step": step, "shapes": [tuple(p.shape) for p in all_params],
-                             "state": opt.state_dict()["state"]}, os.path.join(run_dir, "optimizer_last.pt"))
+                # indexed in all_params order (opt.state_dict() uses param-group order)
+                opt_index = {id(p): i for i, p in enumerate(p for g in opt.param_groups for p in g["params"])}
+                opt_state = opt.state_dict()["state"]
+                save_atomic({"step": step, "shapes": [tuple(p.shape) for p in all_params], "order": "all_params",
+                             "state": {i: opt_state[opt_index[id(p)]] for i, p in enumerate(all_params)
+                                       if opt_index[id(p)] in opt_state}},
+                            os.path.join(run_dir, "optimizer_last.pt"))
                 print(f"[epoch {epoch} step {step}] saved checkpoint -> step_{step}.pt", flush=True)
 
             if step % args.val_every_steps == 0:
