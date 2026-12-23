@@ -122,6 +122,139 @@ CHECKPOINTS = {
 }
 
 
+QWEN_MODEL_ID = "Qwen/Qwen3-VL-2B-Thinking"
+QWEN_GUIDANCE_LAYERS = [0, 4, 8, 12, 16, 20, 24, 27]
+
+
+class LiveVLM:
+    """--live_vlm: the predictor's vlm_old/vlm_new are recomputed by the
+    checkpoint's OWN LoRA-adapted Qwen3-VL, exactly as in its training
+    (train_joint_coupled_normalized.py --lora_vlm --live_vlm), instead of the
+    bundle's cached arrays, which the frozen VLM produced.
+
+    Inputs per sample, all from that sample's own npz: the 32 past frames
+    (imgs[:32] -- layout past32_then_target32, the same past_raw_indices the
+    bundle's own Qwen call saw; the source mp4s are not on this cluster, so
+    these are the V-JEPA-preprocessed 256x256 crops, and Qwen resizes to
+    --qwen_res=256 either way), past_frame_times_seconds, source_avg_fps and
+    the bundle's own prompt (prompt_full, "Describe this video.").
+
+    What follows the prompt matches the checkpoint's own --rev_caption_mode:
+    "none" (job-229 onwards) -> no answer tokens, vlm_new=None, as in training;
+    anything else -> the LoRA VLM's own greedy continuation (16 tokens, the
+    bundle's own max_new_tokens), since EgoDex has no ground-truth caption."""
+
+    def __init__(self, device, lora_r, lora_alpha, qwen_res, prompt=None):
+        from types import SimpleNamespace
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+        from common.lora import apply_lora_to_all_layers, freeze_all_except_lora
+        from common.live_vlm_guidance import register_decoder_hooks_on_model
+
+        print(f"[INFO] --live_vlm: loading {QWEN_MODEL_ID} ...", flush=True)
+        self.device = device
+        self.model = AutoModelForImageTextToText.from_pretrained(QWEN_MODEL_ID, dtype="auto").to(device)
+        self.processor = AutoProcessor.from_pretrained(QWEN_MODEL_ID)
+        self.model.requires_grad_(False)
+        wrapped = apply_lora_to_all_layers(self.model, r=lora_r, alpha=lora_alpha)
+        freeze_all_except_lora(self.model)
+        self.model.eval()
+        print(f"[INFO] --live_vlm: wrapped {len(wrapped)} Linear layers with LoRA (r={lora_r} alpha={lora_alpha})",
+              flush=True)
+        self.saved, _ = register_decoder_hooks_on_model(self.model, QWEN_GUIDANCE_LAYERS)
+        self.qwen_args = SimpleNamespace(qwen_res=qwen_res, layers=QWEN_GUIDANCE_LAYERS)
+        self.prompt = prompt
+        self.answer_mode = "none"
+
+    def load_checkpoint(self, ckpt, path):
+        from common.lora import load_lora_state_dict, reset_lora_to_noop
+        if "vlm_lora_state" in ckpt:
+            load_lora_state_dict(self.model, ckpt["vlm_lora_state"])
+            print(f"[INFO] {path}: loaded its own vlm_lora_state into the live VLM", flush=True)
+        else:
+            reset_lora_to_noop(self.model)
+            print(f"[INFO] {path}: no vlm_lora_state -- live VLM is the frozen base model", flush=True)
+        mode = ckpt.get("rev_caption_mode", "true")
+        self.answer_mode = "none" if mode == "none" else "generate"
+        print(f"[INFO] {path}: rev_caption_mode={mode} -> live answer_mode={self.answer_mode}", flush=True)
+
+    @torch.no_grad()
+    def guidance(self, npz_path):
+        import numpy as np
+        from common.live_vlm_guidance import infer_qwen_teacher_forced_live
+
+        with np.load(npz_path) as d:
+            frames = d["imgs"][:32]
+            times = d["past_frame_times_seconds"].astype(np.float64)
+            fps = float(d["source_avg_fps"])
+            prompt = self.prompt if self.prompt is not None else str(d["prompt_full"])
+            idx = d["vlm_observation_frame_indices"]
+            assert (idx == d["vjepa_input_frame_indices"]).all(), f"{npz_path}: Qwen frames != past frames"
+        vlm_old, vlm_new = infer_qwen_teacher_forced_live(
+            self.qwen_args, self.model, self.processor, self.saved, self.device,
+            frames, times, fps, prompt, "", answer_mode=self.answer_mode, gen_max_new_tokens=16,
+        )
+        return {"vlm_old": vlm_old.float(),
+                "vlm_new": None if self.answer_mode == "none" else vlm_new.float()}
+
+
+def check_live_against_cache(live, loader, n_samples):
+    """Before any checkpoint's LoRA is loaded the live VLM is the frozen base
+    model -- the one the bundle's own vlm_old was cached with. Recomputing it
+    live for a few samples and comparing checks that LiveVLM reproduces the
+    bundle's Qwen input (frames, times, prompt): same token count, small
+    relative difference (bf16/kernel noise only)."""
+    import numpy as np
+    mode, live.answer_mode = live.answer_mode, "none"
+    done = 0
+    for batch in loader:
+        for path in batch[12]:
+            with np.load(path) as d:
+                cached = torch.from_numpy(d["vlm_old"].astype(np.float32)).to(live.device)
+            got = live.guidance(path)["vlm_old"]
+            if got.shape != cached.shape:
+                raise RuntimeError(f"live-vs-cache check: {path}: live vlm_old {tuple(got.shape)} != "
+                                   f"cached {tuple(cached.shape)} -- the Qwen input differs from the bundle's")
+            rel = float((got - cached).norm() / cached.norm())
+            rel_last = float((got[-1] - cached[-1]).norm() / cached[-1].norm())
+            print(f"[CHECK] live (frozen) vs cached vlm_old {os.path.basename(os.path.dirname(path))}/"
+                  f"{os.path.basename(path)}: shape {tuple(got.shape)} rel_diff={rel:.4f} "
+                  f"(last layer {rel_last:.4f})", flush=True)
+            done += 1
+            if done >= n_samples:
+                live.answer_mode = mode
+                return
+
+
+class FutureLatents:
+    """The frozen predictor's forecast for each sample. With --live_vlm it is
+    computed once per sample (live VLM + predictor, both frozen, so it is
+    deterministic) and kept on the CPU in fp16 for the remaining probe epochs
+    -- ~8 MB a sample, ~16 GB for EgoDex's 2000 -- instead of re-running the
+    VLM every epoch. Without --live_vlm it is the original per-call path over
+    the bundle's cached guidance."""
+
+    def __init__(self, predictor, device, live=None):
+        self.predictor = predictor
+        self.device = device
+        self.live = live
+        self.cache = {}
+
+    def __call__(self, s):
+        if self.live is None:
+            with torch.no_grad():
+                return predict_future_latent(
+                    self.predictor, s["in_feats"], {"vlm_old": s["vlm_old"], "vlm_new": s["vlm_new"]}, self.device)
+        key = s["path"]
+        if key not in self.cache:
+            with torch.no_grad():
+                extras = self.live.guidance(key)
+                y = predict_future_latent(self.predictor, s["in_feats"], extras, self.device)
+            self.cache[key] = y.to(torch.float16).cpu()
+            if len(self.cache) % 100 == 0:
+                print(f"[INFO] live guidance + forecast computed for {len(self.cache)} samples", flush=True)
+        return self.cache[key].to(self.device).float()
+
+
 def build_dataloaders(args):
     # dataset_path must be the supervision_hdf5 directory itself -- matches
     # thinker_train.py's own call (its first positional arg is args.data_dir,
@@ -150,10 +283,12 @@ def build_dataloaders(args):
     )
 
 
-def load_frozen_predictor(label, device):
+def load_frozen_predictor(label, device, live=None):
     path = CHECKPOINTS[label] if "=" not in label else label.split("=", 1)[1]
     ckpt = torch.load(path, map_location=device, weights_only=False)
-    if "vlm_lora_state" in ckpt:
+    if live is not None:
+        live.load_checkpoint(ckpt, path)
+    elif "vlm_lora_state" in ckpt:
         # FLAG (2026-11-20, not yet acted on -- user explicitly said not to
         # run a fix yet, just mark it here): this checkpoint was trained
         # with --lora_vlm --live_vlm (train_joint_coupled_normalized.py),
@@ -345,6 +480,7 @@ def batch_to_samples(batch, device, joint_idx):
             "target": target.to(device),                             # (32,J,3), absolute
             "last_pos": last_pos.to(device),                         # (J,3), absolute
             "valid_mask": valid_mask.to(device),                     # (32,J), bool
+            "path": paths[i],                                        # this sample's npz (--live_vlm)
         })
     return samples
 
@@ -480,7 +616,7 @@ def describe(obj, name, depth=0):
         print(f"{pad}{name}: {type(obj).__name__} = {str(obj)[:120]}", flush=True)
 
 
-def run_probe(label, predictor, train_loader, test_loader, device, args, joint_idx):
+def run_probe(label, future, train_loader, test_loader, device, args, joint_idx):
     probe = TokenTrajectoryProbe(
         dim=rev.D_EMBED, hidden_dim=args.probe_hidden_dim,
         n_tokens=rev.T_PER_CLIP, n_joints=len(joint_idx),
@@ -497,10 +633,7 @@ def run_probe(label, predictor, train_loader, test_loader, device, args, joint_i
             samples = batch_to_samples(batch, device, joint_idx)
             pred_list, target_list, mask_list = [], [], []
             for s in samples:
-                with torch.no_grad():
-                    y_future = predict_future_latent(
-                        predictor, s["in_feats"], {"vlm_old": s["vlm_old"], "vlm_new": s["vlm_new"]}, device,
-                    )  # (1,16,256,1024), frozen -- no grad needed through the predictor itself
+                y_future = future(s)  # (1,16,256,1024), frozen -- no grad needed through the predictor itself
                 pred = probe(y_future)[0]  # (32,2,3)
                 if args.target_mode == "displacement":
                     target = s["target"] - s["last_pos"].unsqueeze(0)  # (32,2,3)
@@ -540,9 +673,7 @@ def run_probe(label, predictor, train_loader, test_loader, device, args, joint_i
                 break
             samples = batch_to_samples(batch, device, joint_idx)
             for s in samples:
-                y_future = predict_future_latent(
-                    predictor, s["in_feats"], {"vlm_old": s["vlm_old"], "vlm_new": s["vlm_new"]}, device,
-                )
+                y_future = future(s)
                 pred = probe(y_future)[0]
                 if args.target_mode == "displacement":
                     pred_abs = s["last_pos"].unsqueeze(0) + pred  # reconstruct absolute position
@@ -586,7 +717,7 @@ def run_probe(label, predictor, train_loader, test_loader, device, args, joint_i
     return result
 
 
-def compute_predictor_latent_metrics(label, predictor, loader, device, max_batches=None):
+def compute_predictor_latent_metrics(label, future, loader, device, max_batches=None):
     """FD/SL1/CD on the FROZEN predictor's raw latent forecast, with NO probe
     head involved at all -- unlike ADE/FDE/acc, which need a trained probe to
     decode the latent into xyz, these compare predict_future_latent()'s
@@ -599,9 +730,7 @@ def compute_predictor_latent_metrics(label, predictor, loader, device, max_batch
                 break
             samples = batch_to_samples(batch, device, ALL_JOINT_IDX)  # joint subset is irrelevant: latents don't depend on it
             for s in samples:
-                y_future = predict_future_latent(
-                    predictor, s["in_feats"], {"vlm_old": s["vlm_old"], "vlm_new": s["vlm_new"]}, device,
-                )
+                y_future = future(s)
                 all_pred_latent.append(y_future)
                 all_target_latent.append(s["target_latent"])
     fd, sl1, cd = latent_metrics(torch.cat(all_pred_latent, dim=0), torch.cat(all_target_latent, dim=0))
@@ -658,6 +787,18 @@ def main():
                           "was already trained/reported separately, without re-paying for "
                           "--probe_epochs of training (see compute_predictor_latent_metrics's own "
                           "docstring for why these don't depend on the probe head at all).")
+    ap.add_argument("--live_vlm", action="store_true",
+                     help="recompute vlm_old/vlm_new per sample with the checkpoint's own LoRA-adapted "
+                          "Qwen3-VL (as in its --lora_vlm --live_vlm training) instead of the bundle's "
+                          "cached frozen-VLM arrays -- required for --lora_vlm checkpoints; see LiveVLM")
+    ap.add_argument("--lora_vlm_r", type=int, default=32, help="--live_vlm: the checkpoint's LoRA rank")
+    ap.add_argument("--lora_vlm_alpha", type=int, default=64, help="--live_vlm: the checkpoint's LoRA alpha")
+    ap.add_argument("--qwen_res", type=int, default=256, help="--live_vlm: as in training")
+    ap.add_argument("--check_live_vs_cache", type=int, default=4,
+                     help="--live_vlm: first compare the frozen VLM's live vlm_old with the bundle's "
+                          "cached one on this many test samples (0 to skip)")
+    ap.add_argument("--live_prompt", default=None,
+                     help="--live_vlm: prompt override; default each npz's own prompt_full")
     args = ap.parse_args()
     joint_idx = ALL_JOINT_IDX if args.joint_subset == "all" else WRIST_JOINT_IDX
     print(f"[INFO] joint_subset={args.joint_subset} ({len(joint_idx)} joints)", flush=True)
@@ -688,13 +829,20 @@ def main():
         return
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    live = None
+    if args.live_vlm:
+        live = LiveVLM(device, args.lora_vlm_r, args.lora_vlm_alpha, args.qwen_res, args.live_prompt)
+        if args.check_live_vs_cache:
+            check_live_against_cache(live, test_loader, args.check_live_vs_cache)
 
     if args.latent_metrics_only:
         results = []
         for label in args.checkpoints:
-            predictor = load_frozen_predictor(label, device)
-            latent_result = compute_predictor_latent_metrics(label, predictor, test_loader, device,
+            predictor = load_frozen_predictor(label, device, live)
+            future = FutureLatents(predictor, device, live)
+            latent_result = compute_predictor_latent_metrics(label, future, test_loader, device,
                                                                max_batches=args.max_test_batches)
+            del future
             results.append({"label": label, **latent_result})
             del predictor
             if device.type == "cuda":
@@ -710,14 +858,18 @@ def main():
 
     results = []
     for label in args.checkpoints:
-        predictor = load_frozen_predictor(label, device)
+        predictor = load_frozen_predictor(label, device, live)
+        future = FutureLatents(predictor, device, live)
         # FD/SL1/CD first -- no probe training needed, just a no-grad pass of
         # the frozen predictor over the test set (see the function's own
         # docstring). Computed before run_probe so a result is available even
         # if probe training is later skipped/fails for this checkpoint.
-        latent_result = compute_predictor_latent_metrics(label, predictor, test_loader, device,
+        latent_result = compute_predictor_latent_metrics(label, future, test_loader, device,
                                                            max_batches=args.max_test_batches)
-        probe_result = run_probe(label, predictor, train_loader, test_loader, device, args, joint_idx)
+        probe_result = run_probe(label, future, train_loader, test_loader, device, args, joint_idx)
+        if live is not None:
+            probe_result["guidance"] = f"live LoRA VLM, answer_mode={live.answer_mode}"
+        del future
         results.append({**probe_result, **latent_result})
         del predictor
         if device.type == "cuda":

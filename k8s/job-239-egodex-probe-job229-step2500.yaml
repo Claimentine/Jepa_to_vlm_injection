@@ -1,0 +1,131 @@
+# Step 239: EgoDex trajectory probe (ThinkJEPA's ADE/FDE/acc@0.05, all 52 joints,
+# ADE@H/FDE@H at H in {4,8,16,32}) for the current best checkpoint, job-229's
+# step_2500.pt (B2 recipe, reverse without future caption; v4 val .868, test .853).
+# Same protocol as job-141/142 so it joins their rows: frozen predictor, a small
+# probe head trained on EgoDex train (1861) for 10 epochs, reported on EgoDex test (139).
+#
+# --live_vlm: job-229 fine-tuned the VLM (--lora_vlm) and trained its predictor on
+# guidance computed LIVE by that LoRA VLM, so here vlm_old is likewise recomputed
+# per sample by job-229's own LoRA VLM (no future caption: vlm_new=None, as its
+# rev_caption_mode=none training), not read from the bundle's frozen-VLM cache.
+# Inputs: each npz's own 32 past frames, their times and prompt ("Describe this video.").
+# Each sample's forecast is computed once and kept in RAM (fp16, ~16 GB) for the
+# probe epochs. Runs a short smoke first (which also checks the frozen VLM's live
+# vlm_old against the cached one), then the full probe.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ruixin-egodex-probe-job229-step2500
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: nvidia.com/gpu.product
+                    operator: NotIn
+                    values:
+                      - NVIDIA-TITAN-Xp
+                      - NVIDIA-TITAN-X-Pascal
+                      - NVIDIA-GeForce-GTX-1080
+                      - NVIDIA-GeForce-GTX-1080-Ti
+                      - Quadro-M4000
+                      - Tesla-V100-PCIE-16GB
+                      - Tesla-V100-SXM2-16GB
+                      - Tesla-V100-SXM2-32GB
+                      - NVIDIA-GeForce-RTX-2080-Ti
+                      - NVIDIA-TITAN-RTX
+                  - key: nvidia.com/gpu.memory
+                    operator: Gt
+                    values:
+                      - "16000"
+      containers:
+        - name: egodex-probe-job229-step2500
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command:
+            - "bash"
+          args:
+            - "-c"
+            - |
+              set -euo pipefail
+              PY=/home/jovyan/conda-envs/qwen3vl/bin/python
+              REPO=/code/Jepa_to_vlm_injection
+              OUT=/data/raw_data/egodex_reverse_probe_job229_step2500_live
+              cd "$REPO"
+              nvidia-smi --query-gpu=index,name,memory.total --format=csv
+              mkdir -p "$OUT"
+              run() {
+                "$PY" vans_qa/full_scale/probe_egodex_reverse_adapter.py \
+                  --checkpoints "job229_step2500=/data/raw_data/v4_b2_accum6_revnocap_runs/step_2500.pt" \
+                  --live_vlm --lora_vlm_r 32 --lora_vlm_alpha 64 \
+                  --joint_subset all --batch_size 4 --num_workers 4 --horizons 4 8 16 32 "$@"
+              }
+              echo "=== smoke"
+              run --probe_epochs 1 --max_train_batches 2 --max_test_batches 2 --check_live_vs_cache 4 \
+                --out_json "$OUT/smoke.json" 2>&1 | tee "$OUT/smoke.log"
+              echo "=== full"
+              run --probe_epochs 10 --check_live_vs_cache 0 \
+                --out_json "$OUT/results.json" 2>&1 | tee "$OUT/full_run.log"
+              echo "SCRIPT_DONE"
+          env:
+            - name: VANS_ROOT
+              value: /data
+            - name: THINKJEPA_ROOT
+              value: /home/jovyan/ThinkJEPA
+            - name: HF_HOME
+              value: /data/hf_cache
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          resources:
+            requests: {cpu: "4", memory: "40Gi", ephemeral-storage: "2Gi", nvidia.com/gpu: "1"}
+            limits: {cpu: "4.8", memory: "48Gi", ephemeral-storage: "4Gi", nvidia.com/gpu: "1"}
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /code
+            - name: conda-storage
+              mountPath: /home/jovyan
+            - name: data-storage
+              mountPath: /data
+            - name: shm
+              mountPath: /dev/shm
+      initContainers:
+        - name: init-clone-repo
+          image: alpine/git
+          resources:
+            requests: {cpu: "1", memory: "2Gi", ephemeral-storage: "1Gi"}
+            limits: {cpu: "1", memory: "2Gi", ephemeral-storage: "1200Mi"}
+          args:
+            - clone
+            - --single-branch
+            - https://github.com/Claimentine/Jepa_to_vlm_injection.git
+            - /opt/repo/Jepa_to_vlm_injection
+          volumeMounts:
+            - name: git-repo-code
+              mountPath: /opt/repo
+      volumes:
+        - name: git-repo-code
+          emptyDir: {}
+        - name: conda-storage
+          persistentVolumeClaim:
+            claimName: ruixin-conda-vol-vlm
+        - name: data-storage
+          persistentVolumeClaim:
+            claimName: jepa-vlm-injection-data-vol
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Gi
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      restartPolicy: Never
+
+# Apply with:
+#   kubectl apply -f job-239-egodex-probe-job229-step2500.yaml -n williamli-scvl
