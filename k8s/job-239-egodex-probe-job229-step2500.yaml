@@ -84,8 +84,8 @@ spec:
             - name: PYTHONUNBUFFERED
               value: "1"
           resources:
-            requests: {cpu: "4", memory: "40Gi", ephemeral-storage: "2Gi", nvidia.com/gpu: "1"}
-            limits: {cpu: "4.8", memory: "48Gi", ephemeral-storage: "4Gi", nvidia.com/gpu: "1"}
+            requests: {cpu: "4", memory: "28Gi", ephemeral-storage: "2Gi", nvidia.com/gpu: "1"}
+            limits: {cpu: "4.8", memory: "32Gi", ephemeral-storage: "4Gi", nvidia.com/gpu: "1"}
           volumeMounts:
             - name: git-repo-code
               mountPath: /code
